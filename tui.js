@@ -10,8 +10,8 @@ import { setProp as _$setProp } from "@opentui/solid";
 import { createElement as _$createElement } from "@opentui/solid";
 import { createComponent as _$createComponent } from "@opentui/solid";
 import { readdir as readdir2, stat as stat6 } from "fs/promises";
-import os2 from "os";
-import path4 from "path";
+import os3 from "os";
+import path5 from "path";
 import { Plugin, usePlugin } from "@opencode/plugin/tui";
 import { SyntaxStyle } from "@opentui/core";
 import { Match, Show, Switch, createEffect, createSignal, onCleanup, onMount } from "solid-js";
@@ -510,13 +510,238 @@ function registerGrammars(pluginDirectory) {
   })));
 }
 
+// src/lib/local-link.ts
+import { statSync } from "fs";
+import os2 from "os";
+import path4 from "path";
+import { fileURLToPath } from "url";
+var KNOWN_NON_FILE_SCHEMES = /^(?:https?|mailto|tel|sms|data|javascript|vbscript|blob|about|ftp|ftps|ssh|git|ws|wss|urn|geo|magnet|chrome|edge|vscode|cursor|obsidian|slack|discord|zoommtg|itms-apps|opencode|conversation|sidecar):/i;
+var GENERIC_AUTHORITY_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+var GENERIC_OPAQUE_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]+):(.*)$/;
+var WINDOWS_DRIVE_PREFIX = /^[a-zA-Z]:[\\/]/;
+var LINE_FRAGMENT_RE = /^#L(\d+)(?:[C:]\d+)?(?:[-\u2013]L?\d+(?:[C:]\d+)?)?$/i;
+var LINE_SUFFIX_RE = /:(\d+)(?:(?::\d+)|(?:-\d+))?$/;
+var LINE_ONLY_REST_RE = /^\d+(?:(?::\d+)|(?:-\d+))?$/;
+function parseLineFragment(hash) {
+  const match = LINE_FRAGMENT_RE.exec(hash);
+  if (!match)
+    return;
+  const line = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(line) && line > 0 ? line : undefined;
+}
+function isRegularFile(candidate) {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+function expandHome(rawPath) {
+  if (rawPath === "~")
+    return os2.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path4.join(os2.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+function buildResult(resolvedPath, line) {
+  return line !== undefined ? { path: resolvedPath, line } : { path: resolvedPath };
+}
+function resolveFileUri(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "file:")
+    return null;
+  const line = parseLineFragment(url.hash);
+  url.hash = "";
+  url.search = "";
+  let candidate;
+  try {
+    candidate = fileURLToPath(url);
+  } catch {
+    return null;
+  }
+  const normalized = path4.resolve(candidate);
+  if (isRegularFile(normalized))
+    return buildResult(normalized, line);
+  if (line === undefined) {
+    const suffixMatch = LINE_SUFFIX_RE.exec(candidate);
+    if (suffixMatch) {
+      const stripped = path4.resolve(candidate.slice(0, suffixMatch.index));
+      const suffixLine = Number.parseInt(suffixMatch[1], 10);
+      if (isRegularFile(stripped)) {
+        return buildResult(stripped, Number.isSafeInteger(suffixLine) && suffixLine > 0 ? suffixLine : undefined);
+      }
+    }
+  }
+  return null;
+}
+function resolveCandidatePath(rawPath, baseDir, line) {
+  if (!rawPath)
+    return null;
+  const base = baseDir ?? process.cwd();
+  const direct = path4.resolve(base, expandHome(rawPath));
+  if (isRegularFile(direct))
+    return buildResult(direct, line);
+  if (rawPath.includes("%")) {
+    const decoded = safeDecodeURIComponent(rawPath);
+    if (decoded && decoded !== rawPath) {
+      const decodedPath = path4.resolve(base, expandHome(decoded));
+      if (isRegularFile(decodedPath))
+        return buildResult(decodedPath, line);
+    }
+  }
+  return null;
+}
+function resolveLocalLinkPath(rawUrl, baseDir) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed)
+    return null;
+  if (/^file:/i.test(trimmed)) {
+    return resolveFileUri(trimmed);
+  }
+  if (KNOWN_NON_FILE_SCHEMES.test(trimmed) || GENERIC_AUTHORITY_SCHEME.test(trimmed)) {
+    return null;
+  }
+  if (!WINDOWS_DRIVE_PREFIX.test(trimmed)) {
+    const opaqueMatch = GENERIC_OPAQUE_SCHEME.exec(trimmed);
+    if (opaqueMatch && !LINE_ONLY_REST_RE.test(opaqueMatch[2])) {
+      return null;
+    }
+  }
+  let pathPart = trimmed;
+  let line;
+  const hashIndex = pathPart.indexOf("#");
+  if (hashIndex !== -1) {
+    line = parseLineFragment(pathPart.slice(hashIndex));
+    pathPart = pathPart.slice(0, hashIndex);
+  }
+  if (!pathPart)
+    return null;
+  const exact = resolveCandidatePath(pathPart, baseDir, line);
+  if (exact)
+    return exact;
+  if (line === undefined) {
+    const suffixMatch = LINE_SUFFIX_RE.exec(pathPart);
+    if (suffixMatch) {
+      const stripped = pathPart.slice(0, suffixMatch.index);
+      const suffixLine = Number.parseInt(suffixMatch[1], 10);
+      const parsedLine = Number.isSafeInteger(suffixLine) && suffixLine > 0 ? suffixLine : undefined;
+      return resolveCandidatePath(stripped, baseDir, parsedLine);
+    }
+  }
+  return null;
+}
+function isSelectionClickStart(renderer) {
+  if (typeof renderer.getSelection !== "function")
+    return false;
+  const selection = renderer.getSelection();
+  if (!selection)
+    return false;
+  if (!selection.isStart)
+    return false;
+  if (selection.behavior && selection.behavior !== "cell")
+    return false;
+  if (selection.anchor && selection.focus) {
+    if (selection.anchor.x !== selection.focus.x || selection.anchor.y !== selection.focus.y) {
+      return false;
+    }
+  }
+  if (typeof selection.getSelectedText === "function") {
+    try {
+      if (selection.getSelectedText().length > 0)
+        return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+function installLocalLinkClickInterceptor(rawRenderer, options) {
+  const renderer = rawRenderer;
+  if (!renderer || typeof renderer.sendMouseEvent !== "function" || typeof renderer.getLinkAt !== "function") {
+    return () => {};
+  }
+  const hadOwn = Object.prototype.hasOwnProperty.call(renderer, "sendMouseEvent");
+  const originalSendMouseEvent = renderer.sendMouseEvent;
+  const getLinkAt = renderer.getLinkAt;
+  let leftDown = null;
+  let dragged = false;
+  function wrappedSendMouseEvent(target, event) {
+    if (!event || typeof event.x !== "number" || typeof event.y !== "number") {
+      return originalSendMouseEvent.call(this, target, event);
+    }
+    if (event.type === "down" && event.button === 0) {
+      leftDown = { x: event.x, y: event.y };
+      dragged = false;
+      return originalSendMouseEvent.call(this, target, event);
+    }
+    if (event.type === "drag" || event.type === "drag-end") {
+      if (leftDown !== null)
+        dragged = true;
+      return originalSendMouseEvent.call(this, target, event);
+    }
+    if (event.type === "up" && event.button === 0) {
+      const down = leftDown;
+      const wasDragged = dragged;
+      leftDown = null;
+      dragged = false;
+      const moved = down === null || Math.abs(event.x - down.x) > 1 || Math.abs(event.y - down.y) > 1;
+      const hasSelectionOrDrag = Boolean(event.isDragging || renderer.hasSelection);
+      const isClickStartOnly = hasSelectionOrDrag && isSelectionClickStart(renderer);
+      const blockedBySelection = hasSelectionOrDrag && !isClickStartOnly;
+      if (!wasDragged && !moved && !blockedBySelection) {
+        let url = null;
+        try {
+          url = getLinkAt.call(renderer, event.x, event.y);
+        } catch {
+          url = null;
+        }
+        if (typeof url === "string" && url.length > 0) {
+          const resolved = resolveLocalLinkPath(url, options.getBaseDir());
+          if (resolved) {
+            if (isClickStartOnly && typeof renderer.clearSelection === "function") {
+              try {
+                renderer.clearSelection();
+              } catch {}
+            }
+            options.onOpen(resolved);
+            return;
+          }
+        }
+      }
+    }
+    return originalSendMouseEvent.call(this, target, event);
+  }
+  renderer.sendMouseEvent = wrappedSendMouseEvent;
+  return () => {
+    if (renderer.sendMouseEvent !== wrappedSendMouseEvent)
+      return;
+    if (hadOwn)
+      renderer.sendMouseEvent = originalSendMouseEvent;
+    else
+      delete renderer.sendMouseEvent;
+  };
+}
+
 // src/tui.tsx
 var PANEL_NAME = "fileviewer.view";
 var COMMAND_PREFIX = "fileviewer.";
 registerGrammars(import.meta.dir);
 function expandPath(raw, base) {
-  const expanded = raw.startsWith("~") ? path4.join(os2.homedir(), raw.slice(1)) : raw;
-  return path4.resolve(base ?? process.cwd(), expanded);
+  const expanded = raw.startsWith("~") ? path5.join(os3.homedir(), raw.slice(1)) : raw;
+  return path5.resolve(base ?? process.cwd(), expanded);
 }
 async function isFile(file) {
   try {
@@ -556,7 +781,7 @@ async function pickFile(directory, context) {
     return ext !== undefined && knownExtensions.includes(ext);
   }).slice(0, 500).sort((a, b) => a.name.localeCompare(b.name)).map((entry) => ({
     title: entry.name,
-    value: path4.join(dir, entry.name)
+    value: path5.join(dir, entry.name)
   }));
   if (options.length === 0) {
     context.ui.toast.show({
@@ -610,6 +835,12 @@ var tui_default = Plugin.define({
         }
       })
     });
+    const uninstallLinkInterceptor = installLocalLinkClickInterceptor(context.renderer, {
+      getBaseDir: () => context.location?.directory,
+      onOpen: (resolved) => {
+        requestOpen(context, resolved.path);
+      }
+    });
     const fileViewer = context.client.rpc(FileViewerRpc);
     const unsubscribeRpc = fileViewer.events.on("requested", async (event) => {
       const here = context.location?.directory;
@@ -619,7 +850,10 @@ var tui_default = Plugin.define({
       if (await isFile(file))
         await requestOpen(context, file);
     });
-    return () => unsubscribeRpc();
+    return () => {
+      uninstallLinkInterceptor();
+      unsubscribeRpc();
+    };
   }
 });
 var [currentFile, setCurrentFile] = createSignal();
@@ -636,6 +870,7 @@ function Viewer(props) {
   const [fileLabel, setFileLabel] = createSignal("");
   let scrollbox;
   let style;
+  let loadSeq = 0;
   onMount(() => {
     style = SyntaxStyle.fromStyles({
       default: {
@@ -867,20 +1102,29 @@ function Viewer(props) {
         run: () => props.panel.close()
       }]
     }));
-    loadFile();
   });
-  async function loadFile() {
-    const file = currentFile();
+  async function loadFile(file) {
+    const seq = ++loadSeq;
     if (!file) {
+      setContent(undefined);
+      setHandlerId("");
+      setPageCount(0);
+      setPageImage(undefined);
+      setPageBusy(false);
+      setFileLabel("");
       setStatus("error");
       setError("no file selected \u2014 use /view <path>");
       return;
     }
-    setFileLabel(path4.basename(file));
+    setFileLabel(path5.basename(file));
     setStatus("loading");
+    setContent(undefined);
     setError("");
     setPage(0);
+    setPageCount(0);
     setPageImage(undefined);
+    setPageBusy(false);
+    scrollbox?.scrollTo(0);
     try {
       const handler = pickHandler(file);
       setHandlerId(handler.id);
@@ -889,27 +1133,36 @@ function Viewer(props) {
       const loaded = await handler.load(file, longEdge ? {
         longEdge: Math.min(longEdge, 1400)
       } : undefined);
+      if (seq !== loadSeq)
+        return;
       setContent(loaded);
       const count = loaded.kind === "pages" ? loaded.count : loaded.kind === "animation" ? loaded.frames.length : undefined;
       if (count !== undefined)
         setPageCount(count);
       setStatus("ready");
     } catch (cause) {
+      if (seq !== loadSeq)
+        return;
       setStatus("error");
       setError(cause instanceof Error ? cause.message : String(cause));
     }
   }
+  createEffect(() => {
+    loadFile(currentFile());
+  });
   createEffect(() => {
     const loaded = content();
     if (loaded?.kind === "pages") {
       const index = Math.min(Math.max(page(), 0), loaded.count - 1);
       setPageBusy(true);
       loaded.pagePath(index).then((image) => {
-        if (page() === index) {
+        if (content() === loaded && page() === index) {
           setPageImage(image);
           setPageBusy(false);
         }
       }).catch((cause) => {
+        if (content() !== loaded)
+          return;
         setStatus("error");
         setError(cause instanceof Error ? cause.message : String(cause));
       });

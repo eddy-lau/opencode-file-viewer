@@ -8,6 +8,7 @@ import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, onMoun
 import { knownExtensions, pickHandler } from "./handlers/registry"
 import { FileViewerRpc } from "./rpc"
 import { registerGrammars } from "./lib/grammars"
+import { installLocalLinkClickInterceptor } from "./lib/local-link"
 import type { ViewContent } from "./handlers/types"
 
 const PANEL_NAME = "fileviewer.view"
@@ -106,6 +107,15 @@ export default Plugin.define({
       ),
     })
 
+    // Intercept left clicks on local file links (file://, relative, home, absolute)
+    // so they open inline instead of triggering OpenCode's HTTP-only browser toast.
+    const uninstallLinkInterceptor = installLocalLinkClickInterceptor(context.renderer, {
+      getBaseDir: () => context.location?.directory,
+      onOpen: (resolved) => {
+        void requestOpen(context, resolved.path)
+      },
+    })
+
     // Agent-side `view` tool → server RPC event → open the panel here.
     const fileViewer = context.client.rpc(FileViewerRpc)
     const unsubscribeRpc = fileViewer.events.on("requested", async (event) => {
@@ -115,7 +125,10 @@ export default Plugin.define({
       if (await isFile(file)) await requestOpen(context, file)
     })
 
-    return () => unsubscribeRpc()
+    return () => {
+      uninstallLinkInterceptor()
+      unsubscribeRpc()
+    }
   },
 })
 
@@ -135,6 +148,7 @@ function Viewer(props: { panel: PanelInput }) {
   const [fileLabel, setFileLabel] = createSignal("")
   let scrollbox: ScrollBoxRenderable | undefined
   let style: SyntaxStyle | undefined
+  let loadSeq = 0
 
   onMount(() => {
     // SyntaxStyle is a native resource owned by the host scene.
@@ -270,22 +284,30 @@ function Viewer(props: { panel: PanelInput }) {
         { id: `${COMMAND_PREFIX}close`, title: "Close viewer", bind: "escape", run: () => props.panel.close() },
       ],
     }))
-
-    void loadFile()
   })
 
-  async function loadFile(): Promise<void> {
-    const file = currentFile()
+  async function loadFile(file: string | undefined): Promise<void> {
+    const seq = ++loadSeq
     if (!file) {
+      setContent(undefined)
+      setHandlerId("")
+      setPageCount(0)
+      setPageImage(undefined)
+      setPageBusy(false)
+      setFileLabel("")
       setStatus("error")
       setError("no file selected — use /view <path>")
       return
     }
     setFileLabel(path.basename(file))
     setStatus("loading")
+    setContent(undefined)
     setError("")
     setPage(0)
+    setPageCount(0)
     setPageImage(undefined)
+    setPageBusy(false)
+    scrollbox?.scrollTo(0)
     try {
       const handler = pickHandler(file)
       setHandlerId(handler.id)
@@ -295,15 +317,22 @@ function Viewer(props: { panel: PanelInput }) {
       const resolution = context.renderer.resolution
       const longEdge = resolution ? Math.max(resolution.width, resolution.height) : undefined
       const loaded = await handler.load(file, longEdge ? { longEdge: Math.min(longEdge, 1400) } : undefined)
+      if (seq !== loadSeq) return
       setContent(loaded)
       const count = loaded.kind === "pages" ? loaded.count : loaded.kind === "animation" ? loaded.frames.length : undefined
       if (count !== undefined) setPageCount(count)
       setStatus("ready")
     } catch (cause) {
+      if (seq !== loadSeq) return
       setStatus("error")
       setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
+
+  // Reload immediately whenever currentFile() changes, including when the panel is already open.
+  createEffect(() => {
+    void loadFile(currentFile())
+  })
 
   // Render pages lazily: pagePath may convert a whole page on first visit.
   createEffect(() => {
@@ -314,13 +343,14 @@ function Viewer(props: { panel: PanelInput }) {
       loaded
         .pagePath(index)
         .then((image) => {
-          // ignore stale renders after rapid paging
-          if (page() === index) {
+          // ignore stale renders after rapid paging or file switch
+          if (content() === loaded && page() === index) {
             setPageImage(image)
             setPageBusy(false)
           }
         })
         .catch((cause) => {
+          if (content() !== loaded) return
           setStatus("error")
           setError(cause instanceof Error ? cause.message : String(cause))
         })
