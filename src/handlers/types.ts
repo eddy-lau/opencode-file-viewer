@@ -1,3 +1,12 @@
+/** A local image pre-decoded/resolved for inline rendering inside Markdown. */
+export interface InlineMarkdownImage {
+  /** Path to a PNG/WebP file ready for OpenTUI's ImageRenderable. */
+  readonly path: string
+  readonly width: number
+  readonly height: number
+  readonly originalPath: string
+}
+
 /** What the panel host knows how to render. */
 export type ViewContent =
   | { readonly kind: "image"; readonly path: string }
@@ -12,7 +21,12 @@ export type ViewContent =
       /** Pre-decoded frames (PNG paths), looping in the listed order. */
       readonly frames: readonly { readonly path: string; readonly delayMs: number }[]
     }
-  | { readonly kind: "markdown"; readonly content: string }
+  | {
+      readonly kind: "markdown"
+      readonly content: string
+      /** Preloaded local images keyed by raw src string written in the Markdown. */
+      readonly images?: ReadonlyMap<string, InlineMarkdownImage>
+    }
   | { readonly kind: "code"; readonly content: string; readonly filetype?: string }
 
 export interface ViewerHandler {

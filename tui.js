@@ -10,9 +10,9 @@ import { createElement as _$createElement } from "@opentui/solid";
 import { createComponent as _$createComponent } from "@opentui/solid";
 import { readdir as readdir2, stat as stat6 } from "fs/promises";
 import os4 from "os";
-import path6 from "path";
+import path7 from "path";
 import { Plugin, usePlugin } from "@opencode/plugin/tui";
-import { ImageRenderable, SyntaxStyle, TextRenderable, resolveImageRenderProtocol } from "@opentui/core";
+import { BoxRenderable, ImageRenderable, SyntaxStyle, TextRenderable, resolveImageRenderProtocol } from "@opentui/core";
 import { Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 
 // src/handlers/code.ts
@@ -295,7 +295,7 @@ var imageHandler = {
     const longEdge = target?.longEdge ?? FALLBACK_LONG_EDGE;
     if (ext === "gif")
       return await gifFrames(path);
-    return { kind: "image", path: await decodedPng(path, longEdge) };
+    return { kind: "image", path: (await decodeImageToPng(path, longEdge)).path };
   }
 };
 async function fileExists(file) {
@@ -304,24 +304,65 @@ async function fileExists(file) {
 function frameFile(dir, index) {
   return `${dir}/frame-${String(index + 1).padStart(4, "0")}.png`;
 }
-async function decodedPng(file, longEdge) {
+function readPngDimensions(buf) {
+  if (buf.byteLength < 24 || buf[0] !== 137 || buf[1] !== 80 || buf[2] !== 78 || buf[3] !== 71) {
+    return null;
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const width = view.getUint32(16, false);
+  const height = view.getUint32(20, false);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+async function decodeImageToPng(file, longEdge = FALLBACK_LONG_EDGE) {
   const key = await fileKey(file);
   const cached = await cachedFile(key, "decoded.png");
-  if (cached)
-    return cached;
+  if (cached) {
+    const dims = readPngDimensions(new Uint8Array(await readFile4(cached)));
+    if (dims)
+      return { path: cached, ...dims };
+  }
   pruneCache();
   const image = new mupdf2.Image(await readFile4(file));
   try {
     const pixmap = image.toPixmap();
     try {
-      const natural = Math.max(pixmap.getWidth(), pixmap.getHeight()) || longEdge;
-      const data = natural > longEdge ? await renderScaledPng(image, Math.round(pixmap.getWidth() * longEdge / natural), Math.round(pixmap.getHeight() * longEdge / natural)) : pixmap.asPNG();
-      return await writeCacheFile(key, "decoded.png", data);
+      const naturalW = pixmap.getWidth();
+      const naturalH = pixmap.getHeight();
+      const natural = Math.max(naturalW, naturalH) || longEdge;
+      const width = natural > longEdge ? Math.max(1, Math.round(naturalW * longEdge / natural)) : naturalW;
+      const height = natural > longEdge ? Math.max(1, Math.round(naturalH * longEdge / natural)) : naturalH;
+      const data = natural > longEdge ? await renderScaledPng(image, width, height) : pixmap.asPNG();
+      const outPath = await writeCacheFile(key, "decoded.png", data);
+      return { path: outPath, width, height };
     } finally {
       pixmap.destroy();
     }
   } finally {
     image.destroy();
+  }
+}
+async function decodeGifFirstFrame(file) {
+  const key = await fileKey(file);
+  const cached = await cachedFile(key, "frame-0001.png");
+  if (cached) {
+    const dims = readPngDimensions(new Uint8Array(await readFile4(cached)));
+    if (dims)
+      return { path: cached, ...dims };
+  }
+  pruneCache();
+  const reader = new GifReader(new Uint8Array(await readFile4(file)));
+  if (reader.numFrames() === 0)
+    throw new Error("GIF has no frames");
+  const { width, height } = reader;
+  const pixmap = new mupdf2.Pixmap(mupdf2.ColorSpace.DeviceRGB, [0, 0, width, height], true);
+  try {
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    reader.decodeAndBlitFrameRGBA(0, pixels);
+    pixmap.getPixels().set(pixels);
+    const outPath = await writeCacheFile(key, "frame-0001.png", pixmap.asPNG());
+    return { path: outPath, width, height };
+  } finally {
+    pixmap.destroy();
   }
 }
 async function renderScaledPng(image, width, height) {
@@ -392,7 +433,7 @@ async function frameContent(dir, delays, verifyFiles) {
 }
 
 // src/handlers/markdown.ts
-import { readFile as readFile5 } from "fs/promises";
+import { readFile as readFile6 } from "fs/promises";
 
 // src/lib/diagram.ts
 import { createHash as createHash2 } from "crypto";
@@ -898,154 +939,15 @@ function computeDiagramCellSize(input) {
   return { width: Math.min(displayCols, clampedCols), height: maxRows };
 }
 
-// src/handlers/markdown.ts
-var EXTENSIONS4 = ["md", "markdown", "mdx"];
-var markdownHandler = {
-  id: "markdown",
-  extensions: EXTENSIONS4,
-  async load(path) {
-    const content = await readFile5(path, "utf8");
-    if (markdownHasDiagrams(content)) {
-      await ensureDiagramRendererReady();
-    }
-    return { kind: "markdown", content };
-  }
-};
-
-// src/handlers/mermaid.ts
-import { readFile as readFile6 } from "fs/promises";
-var EXTENSIONS5 = ["mmd", "mermaid"];
-var mermaidHandler = {
-  id: "mermaid",
-  extensions: EXTENSIONS5,
-  async load(file, target) {
-    const source = await readFile6(file, "utf8");
-    await ensureDiagramRendererReady();
-    try {
-      const rendered = renderMermaidToSvg(source, "dark");
-      const png = renderSvgToPngSync(rendered.svg, {
-        maxWidth: Math.max(1600, target?.longEdge ?? 2400),
-        background: "#11161d"
-      });
-      if (png)
-        return { kind: "image", path: png.path };
-    } catch {}
-    return { kind: "code", content: source, filetype: "mermaid" };
-  }
-};
-
-// src/handlers/office.ts
-import { existsSync as existsSync2 } from "fs";
-import { stat as stat5 } from "fs/promises";
-import path3 from "path";
-var EXTENSIONS6 = ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "odt", "ods", "odp", "rtf", "svg"];
-function sofficeBinary() {
-  return Bun.which("soffice") ?? (process.platform === "win32" ? [
-    path3.join(process.env["PROGRAMFILES"] ?? "C:\\Program Files", "LibreOffice", "program", "soffice.exe"),
-    path3.join(process.env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "LibreOffice", "program", "soffice.exe")
-  ].find((candidate) => existsSync2(candidate)) : "/Applications/LibreOffice.app/Contents/MacOS/soffice");
-}
-async function convertToPdf(file, key) {
-  const base = path3.basename(file, path3.extname(file));
-  const existing = await cachedFile(key, `${base}.pdf`);
-  if (existing)
-    return existing;
-  const soffice = sofficeBinary();
-  if (!soffice) {
-    throw new Error("LibreOffice not found \u2014 install with `brew install --cask libreoffice` to view office files");
-  }
-  const dir = await cacheDir(key);
-  const proc = Bun.spawn([soffice, "--headless", "--convert-to", "pdf", "--outdir", dir, file], {
-    stdout: "ignore",
-    stderr: "pipe"
-  });
-  const timeout = setTimeout(() => proc.kill(), 120000);
-  try {
-    const code = await proc.exited;
-    if (code !== 0) {
-      const stderr = await new Response(proc.stderr).text();
-      throw new Error(`soffice exited ${code}: ${stderr.trim().slice(0, 200)}`);
-    }
-  } finally {
-    clearTimeout(timeout);
-  }
-  const converted = path3.join(dir, `${base}.pdf`);
-  await stat5(converted);
-  return converted;
-}
-var officeHandler = {
-  id: "office",
-  extensions: EXTENSIONS6,
-  async load(file) {
-    const key = await fileKey(file);
-    const pdf = await convertToPdf(file, key);
-    return documentHandler.load(pdf);
-  }
-};
-
-// src/handlers/registry.ts
-var handlers = [
-  imageHandler,
-  documentHandler,
-  officeHandler,
-  mermaidHandler,
-  markdownHandler,
-  dataHandler,
-  codeHandler
-];
-var knownExtensions = handlers.flatMap((handler) => [...handler.extensions]);
-function pickHandler(file) {
-  const ext = file.split(".").pop()?.toLowerCase();
-  return handlers.find((handler) => ext !== undefined && handler.extensions.includes(ext)) ?? codeHandler;
-}
-
-// src/rpc.ts
-var FileViewerRpc = {
-  id: "file-viewer",
-  methods: {},
-  events: {
-    requested: {
-      schema: {
-        type: "object",
-        properties: { path: { type: "string" } },
-        required: ["path"],
-        additionalProperties: false
-      }
-    }
-  }
-};
-
-// src/lib/grammars.ts
+// src/lib/markdown-images.ts
+import { readFile as readFile5 } from "fs/promises";
 import path4 from "path";
-import { addDefaultParsers } from "@opentui/core";
-var GRAMMARS = [
-  { filetype: "python", wasm: "python", aliases: ["py"] },
-  { filetype: "rust", wasm: "rust", aliases: ["rs"] },
-  { filetype: "c", wasm: "c", aliases: [] },
-  { filetype: "cpp", wasm: "cpp", aliases: [] },
-  { filetype: "go", wasm: "go", aliases: [] },
-  { filetype: "java", wasm: "java", aliases: [] },
-  { filetype: "kotlin", wasm: "kotlin", aliases: ["kt"] },
-  { filetype: "swift", wasm: "swift", aliases: [] },
-  { filetype: "objc", wasm: "objc", aliases: [] },
-  { filetype: "json", wasm: "json", aliases: [] },
-  { filetype: "yaml", wasm: "yaml", aliases: ["yml"] },
-  { filetype: "toml", wasm: "toml", aliases: [] }
-];
-function registerGrammars(pluginDirectory) {
-  const grammars = path4.join(pluginDirectory, "assets", "grammars");
-  addDefaultParsers(GRAMMARS.map((grammar) => ({
-    filetype: grammar.filetype,
-    aliases: [...grammar.aliases],
-    wasm: path4.join(grammars, grammar.filetype, `tree-sitter-${grammar.wasm}.wasm`),
-    queries: { highlights: [path4.join(grammars, grammar.filetype, "highlights.scm")] }
-  })));
-}
+import * as mupdf3 from "mupdf";
 
 // src/lib/local-link.ts
 import { statSync as statSync2 } from "fs";
 import os3 from "os";
-import path5 from "path";
+import path3 from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 var KNOWN_NON_FILE_SCHEMES = /^(?:https?|mailto|tel|sms|data|javascript|vbscript|blob|about|ftp|ftps|ssh|git|ws|wss|urn|geo|magnet|chrome|edge|vscode|cursor|obsidian|slack|discord|zoommtg|itms-apps|opencode|conversation|sidecar):/i;
 var GENERIC_AUTHORITY_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
@@ -1072,7 +974,7 @@ function expandHome(rawPath) {
   if (rawPath === "~")
     return os3.homedir();
   if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
-    return path5.join(os3.homedir(), rawPath.slice(2));
+    return path3.join(os3.homedir(), rawPath.slice(2));
   }
   return rawPath;
 }
@@ -1104,13 +1006,13 @@ function resolveFileUri(raw) {
   } catch {
     return null;
   }
-  const normalized = path5.resolve(candidate);
+  const normalized = path3.resolve(candidate);
   if (isRegularFile(normalized))
     return buildResult(normalized, line);
   if (line === undefined) {
     const suffixMatch = LINE_SUFFIX_RE.exec(candidate);
     if (suffixMatch) {
-      const stripped = path5.resolve(candidate.slice(0, suffixMatch.index));
+      const stripped = path3.resolve(candidate.slice(0, suffixMatch.index));
       const suffixLine = Number.parseInt(suffixMatch[1], 10);
       if (isRegularFile(stripped)) {
         return buildResult(stripped, Number.isSafeInteger(suffixLine) && suffixLine > 0 ? suffixLine : undefined);
@@ -1123,13 +1025,13 @@ function resolveCandidatePath(rawPath, baseDir, line) {
   if (!rawPath)
     return null;
   const base = baseDir ?? process.cwd();
-  const direct = path5.resolve(base, expandHome(rawPath));
+  const direct = path3.resolve(base, expandHome(rawPath));
   if (isRegularFile(direct))
     return buildResult(direct, line);
   if (rawPath.includes("%")) {
     const decoded = safeDecodeURIComponent(rawPath);
     if (decoded && decoded !== rawPath) {
-      const decodedPath = path5.resolve(base, expandHome(decoded));
+      const decodedPath = path3.resolve(base, expandHome(decoded));
       if (isRegularFile(decodedPath))
         return buildResult(decodedPath, line);
     }
@@ -1267,14 +1169,367 @@ function installLocalLinkClickInterceptor(rawRenderer, options) {
   };
 }
 
+// src/lib/markdown-images.ts
+var SUPPORTED_IMAGE_EXTENSIONS = new Set(["png", "webp", "jpg", "jpeg", "bmp", "tif", "tiff", "gif", "svg"]);
+var NATIVE_IMAGE_EXTENSIONS = new Set(["png", "webp"]);
+function maskCodeRegions(markdown) {
+  let masked = markdown.replace(/(^|\n)([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g, (match) => match.replace(/[^\n]/g, " "));
+  masked = masked.replace(/(`+)([\s\S]*?)\1/g, (match) => match.replace(/[^\n]/g, " "));
+  return masked;
+}
+function parseMarkdownLinkTarget(inner) {
+  const trimmed = inner.trim();
+  if (!trimmed)
+    return "";
+  if (trimmed.startsWith("<")) {
+    const close = trimmed.indexOf(">");
+    if (close > 1)
+      return trimmed.slice(1, close).trim();
+  }
+  const titleSplit = trimmed.match(/^(\S+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$/);
+  if (titleSplit)
+    return titleSplit[1];
+  return trimmed;
+}
+function parseHtmlAttr(attrs, name) {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const match = re.exec(attrs);
+  return match ? match[1] ?? match[2] ?? match[3] : undefined;
+}
+function extractMarkdownImages(raw) {
+  const masked = maskCodeRegions(raw);
+  const results = [];
+  const combined = /\[!\[([^\]]*)\]\(([^)\n]+)\)\]\([^)\n]+\)|!\[([^\]]*)\]\(([^)\n]+)\)|<img\b([^>]*?)\/?\s*>/gi;
+  let match;
+  while ((match = combined.exec(masked)) !== null) {
+    const fullRaw = raw.slice(match.index, match.index + match[0].length);
+    if (match[2] !== undefined) {
+      const src = parseMarkdownLinkTarget(raw.slice(match.index, match.index + match[0].length).match(/!\[[^\]]*\]\(([^)\n]+)\)/)?.[1] ?? match[2]);
+      if (src) {
+        results.push({ index: match.index, image: { src, alt: (match[1] ?? "").trim(), raw: fullRaw } });
+      }
+    } else if (match[4] !== undefined) {
+      const src = parseMarkdownLinkTarget(match[4]);
+      if (src) {
+        results.push({ index: match.index, image: { src, alt: (match[3] ?? "").trim(), raw: fullRaw } });
+      }
+    } else if (match[5] !== undefined) {
+      const attrs = match[5];
+      const src = parseHtmlAttr(attrs, "src")?.trim();
+      if (src) {
+        const alt = (parseHtmlAttr(attrs, "alt") ?? "").trim();
+        const widthAttr = parseHtmlAttr(attrs, "width");
+        const parsedWidth = widthAttr ? Number.parseInt(widthAttr, 10) : NaN;
+        results.push({
+          index: match.index,
+          image: {
+            src,
+            alt,
+            htmlWidth: Number.isFinite(parsedWidth) && parsedWidth > 0 ? parsedWidth : undefined,
+            raw: fullRaw
+          }
+        });
+      }
+    }
+  }
+  results.sort((a, b) => a.index - b.index);
+  return results.map((entry) => entry.image);
+}
+function isImageOnlyBlock(raw, images) {
+  if (images.length === 0)
+    return false;
+  let remaining = raw.replace(/<!--[\s\S]*?-->/g, "");
+  for (const image of images) {
+    remaining = remaining.replace(image.raw, "");
+  }
+  return remaining.trim().length === 0;
+}
+function resolveMarkdownImagePath(rawSrc, markdownDir) {
+  const resolved = resolveLocalLinkPath(rawSrc, markdownDir);
+  if (!resolved)
+    return null;
+  const ext = path4.extname(resolved.path).slice(1).toLowerCase();
+  if (!SUPPORTED_IMAGE_EXTENSIONS.has(ext))
+    return null;
+  return resolved.path;
+}
+function readWebpDimensions(buf) {
+  if (buf.byteLength < 30)
+    return null;
+  const ascii = (start, len) => String.fromCharCode(...buf.subarray(start, start + len));
+  if (ascii(0, 4) !== "RIFF" || ascii(8, 4) !== "WEBP")
+    return null;
+  const chunk = ascii(12, 4);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (chunk === "VP8X") {
+    const width = 1 + (buf[24] | buf[25] << 8 | buf[26] << 16);
+    const height = 1 + (buf[27] | buf[28] << 8 | buf[29] << 16);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunk === "VP8 " && buf.byteLength >= 30) {
+    const width = view.getUint16(26, true) & 16383;
+    const height = view.getUint16(28, true) & 16383;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunk === "VP8L" && buf.byteLength >= 25 && buf[20] === 47) {
+    const bits = view.getUint32(21, true);
+    const width = (bits & 16383) + 1;
+    const height = (bits >> 14 & 16383) + 1;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  return null;
+}
+async function readNativeImageDimensions(file, ext) {
+  const buf = new Uint8Array(await readFile5(file));
+  const headerDims = ext === "png" ? readPngDimensions(buf) : readWebpDimensions(buf);
+  if (headerDims)
+    return headerDims;
+  const img = new mupdf3.Image(buf);
+  try {
+    const pixmap = img.toPixmap();
+    try {
+      return { width: Math.max(1, pixmap.getWidth()), height: Math.max(1, pixmap.getHeight()) };
+    } finally {
+      pixmap.destroy();
+    }
+  } finally {
+    img.destroy();
+  }
+}
+async function prepareOneImage(resolvedPath, longEdge) {
+  const ext = path4.extname(resolvedPath).slice(1).toLowerCase();
+  try {
+    if (NATIVE_IMAGE_EXTENSIONS.has(ext)) {
+      const dims = await readNativeImageDimensions(resolvedPath, ext);
+      return { path: resolvedPath, width: dims.width, height: dims.height, originalPath: resolvedPath };
+    }
+    if (ext === "gif") {
+      const frame = await decodeGifFirstFrame(resolvedPath);
+      return { path: frame.path, width: frame.width, height: frame.height, originalPath: resolvedPath };
+    }
+    if (ext === "svg") {
+      await ensureDiagramRendererReady();
+      const svgText = await readFile5(resolvedPath, "utf8");
+      const rendered = renderDiagramToSvg("svg", svgText, "dark");
+      if (!rendered)
+        return null;
+      const png = renderSvgToPngSync(rendered.svg, { maxWidth: Math.max(1600, longEdge), background: "#11161d" });
+      if (!png)
+        return null;
+      return { path: png.path, width: png.width, height: png.height, originalPath: resolvedPath };
+    }
+    const decoded = await decodeImageToPng(resolvedPath, longEdge);
+    return { path: decoded.path, width: decoded.width, height: decoded.height, originalPath: resolvedPath };
+  } catch {
+    return null;
+  }
+}
+async function prepareMarkdownImages(markdown, markdownFile, longEdge = 1600) {
+  const extracted = extractMarkdownImages(markdown);
+  const map = new Map;
+  if (extracted.length === 0)
+    return map;
+  const markdownDir = path4.dirname(path4.resolve(markdownFile));
+  const uniqueSrcs = new Set(extracted.map((item) => item.src));
+  const preparedByPath = new Map;
+  await Promise.all([...uniqueSrcs].map(async (rawSrc) => {
+    const resolvedPath = resolveMarkdownImagePath(rawSrc, markdownDir);
+    if (!resolvedPath)
+      return;
+    let prepared = preparedByPath.get(resolvedPath);
+    if (prepared === undefined) {
+      prepared = await prepareOneImage(resolvedPath, longEdge);
+      preparedByPath.set(resolvedPath, prepared);
+    }
+    if (prepared)
+      map.set(rawSrc, prepared);
+  }));
+  return map;
+}
+function markdownHasInlineSvgHtml(markdown) {
+  return /<svg\b/i.test(maskCodeRegions(markdown));
+}
+function computeInlineImageCellSize(input) {
+  const availCols = Math.max(24, Math.floor(input.panelWidth) - 4);
+  const hasPixelRes = Boolean(input.resolution) && (input.resolution?.width ?? 0) > 0 && (input.resolution?.height ?? 0) > 0 && (input.terminalWidth ?? 0) > 0 && (input.terminalHeight ?? 0) > 0;
+  let cellW = 10;
+  let cellAspectRatio = 2;
+  if (hasPixelRes) {
+    const cw = input.resolution.width / input.terminalWidth;
+    const ch = input.resolution.height / input.terminalHeight;
+    if (cw > 0 && ch > 0) {
+      cellW = cw;
+      cellAspectRatio = ch / cw;
+    }
+  }
+  const zoom = Math.max(0.5, Math.min(2.5, input.zoom ?? 1));
+  const targetPxWidth = input.htmlWidth ? Math.min(input.imageWidth, input.htmlWidth * (cellW >= 16 ? 2 : 1)) : input.imageWidth;
+  const naturalCols = Math.ceil(targetPxWidth / cellW * zoom);
+  const displayCols = Math.max(8, Math.min(availCols, naturalCols));
+  const maxRows = input.maxRows ?? 48;
+  const aspect = input.imageWidth > 0 ? input.imageHeight / input.imageWidth : 0.6;
+  const idealRows = Math.max(3, Math.ceil(aspect * displayCols / cellAspectRatio));
+  if (idealRows <= maxRows) {
+    return { width: displayCols, height: idealRows };
+  }
+  const clampedCols = Math.max(8, Math.round(maxRows * cellAspectRatio / aspect));
+  return { width: Math.min(displayCols, clampedCols), height: maxRows };
+}
+
+// src/handlers/markdown.ts
+var EXTENSIONS4 = ["md", "markdown", "mdx"];
+var markdownHandler = {
+  id: "markdown",
+  extensions: EXTENSIONS4,
+  async load(path, target) {
+    const content = await readFile6(path, "utf8");
+    const needsResvg = markdownHasDiagrams(content) || markdownHasInlineSvgHtml(content);
+    const [, images] = await Promise.all([
+      needsResvg ? ensureDiagramRendererReady() : Promise.resolve(),
+      prepareMarkdownImages(content, path, target?.longEdge)
+    ]);
+    return { kind: "markdown", content, images: images.size > 0 ? images : undefined };
+  }
+};
+
+// src/handlers/mermaid.ts
+import { readFile as readFile7 } from "fs/promises";
+var EXTENSIONS5 = ["mmd", "mermaid"];
+var mermaidHandler = {
+  id: "mermaid",
+  extensions: EXTENSIONS5,
+  async load(file, target) {
+    const source = await readFile7(file, "utf8");
+    await ensureDiagramRendererReady();
+    try {
+      const rendered = renderMermaidToSvg(source, "dark");
+      const png = renderSvgToPngSync(rendered.svg, {
+        maxWidth: Math.max(1600, target?.longEdge ?? 2400),
+        background: "#11161d"
+      });
+      if (png)
+        return { kind: "image", path: png.path };
+    } catch {}
+    return { kind: "code", content: source, filetype: "mermaid" };
+  }
+};
+
+// src/handlers/office.ts
+import { existsSync as existsSync2 } from "fs";
+import { stat as stat5 } from "fs/promises";
+import path5 from "path";
+var EXTENSIONS6 = ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "odt", "ods", "odp", "rtf", "svg"];
+function sofficeBinary() {
+  return Bun.which("soffice") ?? (process.platform === "win32" ? [
+    path5.join(process.env["PROGRAMFILES"] ?? "C:\\Program Files", "LibreOffice", "program", "soffice.exe"),
+    path5.join(process.env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "LibreOffice", "program", "soffice.exe")
+  ].find((candidate) => existsSync2(candidate)) : "/Applications/LibreOffice.app/Contents/MacOS/soffice");
+}
+async function convertToPdf(file, key) {
+  const base = path5.basename(file, path5.extname(file));
+  const existing = await cachedFile(key, `${base}.pdf`);
+  if (existing)
+    return existing;
+  const soffice = sofficeBinary();
+  if (!soffice) {
+    throw new Error("LibreOffice not found \u2014 install with `brew install --cask libreoffice` to view office files");
+  }
+  const dir = await cacheDir(key);
+  const proc = Bun.spawn([soffice, "--headless", "--convert-to", "pdf", "--outdir", dir, file], {
+    stdout: "ignore",
+    stderr: "pipe"
+  });
+  const timeout = setTimeout(() => proc.kill(), 120000);
+  try {
+    const code = await proc.exited;
+    if (code !== 0) {
+      const stderr = await new Response(proc.stderr).text();
+      throw new Error(`soffice exited ${code}: ${stderr.trim().slice(0, 200)}`);
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
+  const converted = path5.join(dir, `${base}.pdf`);
+  await stat5(converted);
+  return converted;
+}
+var officeHandler = {
+  id: "office",
+  extensions: EXTENSIONS6,
+  async load(file) {
+    const key = await fileKey(file);
+    const pdf = await convertToPdf(file, key);
+    return documentHandler.load(pdf);
+  }
+};
+
+// src/handlers/registry.ts
+var handlers = [
+  imageHandler,
+  documentHandler,
+  officeHandler,
+  mermaidHandler,
+  markdownHandler,
+  dataHandler,
+  codeHandler
+];
+var knownExtensions = handlers.flatMap((handler) => [...handler.extensions]);
+function pickHandler(file) {
+  const ext = file.split(".").pop()?.toLowerCase();
+  return handlers.find((handler) => ext !== undefined && handler.extensions.includes(ext)) ?? codeHandler;
+}
+
+// src/rpc.ts
+var FileViewerRpc = {
+  id: "file-viewer",
+  methods: {},
+  events: {
+    requested: {
+      schema: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+        additionalProperties: false
+      }
+    }
+  }
+};
+
+// src/lib/grammars.ts
+import path6 from "path";
+import { addDefaultParsers } from "@opentui/core";
+var GRAMMARS = [
+  { filetype: "python", wasm: "python", aliases: ["py"] },
+  { filetype: "rust", wasm: "rust", aliases: ["rs"] },
+  { filetype: "c", wasm: "c", aliases: [] },
+  { filetype: "cpp", wasm: "cpp", aliases: [] },
+  { filetype: "go", wasm: "go", aliases: [] },
+  { filetype: "java", wasm: "java", aliases: [] },
+  { filetype: "kotlin", wasm: "kotlin", aliases: ["kt"] },
+  { filetype: "swift", wasm: "swift", aliases: [] },
+  { filetype: "objc", wasm: "objc", aliases: [] },
+  { filetype: "json", wasm: "json", aliases: [] },
+  { filetype: "yaml", wasm: "yaml", aliases: ["yml"] },
+  { filetype: "toml", wasm: "toml", aliases: [] }
+];
+function registerGrammars(pluginDirectory) {
+  const grammars = path6.join(pluginDirectory, "assets", "grammars");
+  addDefaultParsers(GRAMMARS.map((grammar) => ({
+    filetype: grammar.filetype,
+    aliases: [...grammar.aliases],
+    wasm: path6.join(grammars, grammar.filetype, `tree-sitter-${grammar.wasm}.wasm`),
+    queries: { highlights: [path6.join(grammars, grammar.filetype, "highlights.scm")] }
+  })));
+}
+
 // src/tui.tsx
 var PANEL_NAME = "fileviewer.view";
 var COMMAND_PREFIX = "fileviewer.";
 registerGrammars(import.meta.dir);
 ensureDiagramRendererReady();
 function expandPath(raw, base) {
-  const expanded = raw.startsWith("~") ? path6.join(os4.homedir(), raw.slice(1)) : raw;
-  return path6.resolve(base ?? process.cwd(), expanded);
+  const expanded = raw.startsWith("~") ? path7.join(os4.homedir(), raw.slice(1)) : raw;
+  return path7.resolve(base ?? process.cwd(), expanded);
 }
 async function isFile(file) {
   try {
@@ -1314,7 +1569,7 @@ async function pickFile(directory, context) {
     return ext !== undefined && knownExtensions.includes(ext);
   }).slice(0, 500).sort((a, b) => a.name.localeCompare(b.name)).map((entry) => ({
     title: entry.name,
-    value: path6.join(dir, entry.name)
+    value: path7.join(dir, entry.name)
   }));
   if (options.length === 0) {
     context.ui.toast.show({
@@ -1692,7 +1947,7 @@ function Viewer(props) {
       setError("no file selected \u2014 use /view <path>");
       return;
     }
-    setFileLabel(path6.basename(file));
+    setFileLabel(path7.basename(file));
     setStatus("loading");
     setContent(undefined);
     setError("");
@@ -1767,6 +2022,10 @@ function Viewer(props) {
   const markdownRenderBlock = createMemo(() => {
     if (rawDiagrams())
       return;
+    const loaded = content();
+    const images = loaded?.kind === "markdown" ? loaded.images : undefined;
+    const hasInlineSvg = loaded?.kind === "markdown" && markdownHasInlineSvgHtml(loaded.content);
+    const needsNonCodeBlocks = Boolean(images && images.size > 0 || hasInlineSvg);
     const panelWidth = props.panel.width;
     const zoom = diagramZoom();
     const themeMode = context.themeMode === "light" ? "light" : "dark";
@@ -1775,17 +2034,66 @@ function Viewer(props) {
     const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasResolution);
     const supportsPixelImages = protocol !== "blocks";
     const background = themeMode === "light" ? "#ffffff" : "#11161d";
-    const renderCodeBlock = (block) => {
-      if (block.kind !== "code" && block.type !== "code")
+    const mutedFg = themeMode === "light" ? "#57606a" : "#8b949e";
+    const renderBlock = (block, blockCtx) => {
+      const kind = block.kind ?? block.type;
+      if (kind === "code") {
+        const lang = (block.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase();
+        if (!lang || !isDiagramLanguage(lang))
+          return;
+        const source = block.text ?? "";
+        if (!source.trim())
+          return;
+        if (supportsPixelImages) {
+          const rendered = renderDiagramToSvg(lang, source, themeMode);
+          if (rendered) {
+            const png = renderSvgToPngSync(rendered.svg, {
+              maxWidth: 2400,
+              background
+            });
+            if (png) {
+              const size = computeDiagramCellSize({
+                svgWidth: rendered.width,
+                svgHeight: rendered.height,
+                panelWidth,
+                terminalWidth: renderer.terminalWidth,
+                terminalHeight: renderer.terminalHeight,
+                resolution: renderer.resolution,
+                zoom
+              });
+              return new ImageRenderable(renderer, {
+                source: png.path,
+                fit: "fit",
+                protocol: "auto",
+                flexShrink: 0,
+                width: size.width,
+                height: size.height,
+                marginTop: 1,
+                marginBottom: 1
+              });
+            }
+          }
+        }
+        const ascii = renderDiagramAscii(lang, source);
+        if (ascii) {
+          return new TextRenderable(renderer, {
+            content: ascii,
+            fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
+            flexShrink: 0,
+            wrapMode: "none",
+            marginTop: 1,
+            marginBottom: 1
+          });
+        }
         return;
-      const lang = (block.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase();
-      if (!lang || !isDiagramLanguage(lang))
+      }
+      if (kind !== "paragraph" && kind !== "html")
         return;
-      const source = block.text ?? "";
-      if (!source.trim())
+      const raw = block.raw ?? "";
+      if (!raw)
         return;
-      if (supportsPixelImages) {
-        const rendered = renderDiagramToSvg(lang, source, themeMode);
+      if (kind === "html" && /<svg\b/i.test(raw) && supportsPixelImages) {
+        const rendered = renderDiagramToSvg("svg", raw, themeMode);
         if (rendered) {
           const png = renderSvgToPngSync(rendered.svg, {
             maxWidth: 2400,
@@ -1814,21 +2122,90 @@ function Viewer(props) {
           }
         }
       }
-      const ascii = renderDiagramAscii(lang, source);
-      if (ascii) {
-        return new TextRenderable(renderer, {
-          content: ascii,
-          fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
-          flexShrink: 0,
-          wrapMode: "none",
-          marginTop: 1,
-          marginBottom: 1
-        });
+      if (!images || images.size === 0)
+        return;
+      const extracted = extractMarkdownImages(raw);
+      if (extracted.length === 0)
+        return;
+      const matched = extracted.map((item) => ({
+        item,
+        resolved: images.get(item.src)
+      })).filter((entry) => Boolean(entry.resolved));
+      if (matched.length === 0)
+        return;
+      const imageNodes = [];
+      for (const {
+        item,
+        resolved
+      } of matched) {
+        if (supportsPixelImages) {
+          const size = computeInlineImageCellSize({
+            imageWidth: resolved.width,
+            imageHeight: resolved.height,
+            panelWidth,
+            terminalWidth: renderer.terminalWidth,
+            terminalHeight: renderer.terminalHeight,
+            resolution: renderer.resolution,
+            htmlWidth: item.htmlWidth,
+            zoom
+          });
+          imageNodes.push(new ImageRenderable(renderer, {
+            source: resolved.path,
+            fit: "fit",
+            protocol: "auto",
+            flexShrink: 0,
+            width: size.width,
+            height: size.height,
+            marginTop: 1,
+            marginBottom: item.alt ? 0 : 1
+          }));
+          if (item.alt) {
+            imageNodes.push(new TextRenderable(renderer, {
+              content: item.alt,
+              fg: mutedFg,
+              flexShrink: 0,
+              marginBottom: 1
+            }));
+          }
+        } else {
+          const filename = path7.basename(resolved.originalPath);
+          const label = item.alt ? `[image: ${item.alt} \u2014 ${filename}]` : `[image: ${filename}]`;
+          imageNodes.push(new TextRenderable(renderer, {
+            content: label,
+            fg: mutedFg,
+            flexShrink: 0,
+            marginTop: 1,
+            marginBottom: 1
+          }));
+        }
       }
-      return;
+      const imageOnly = matched.length === extracted.length && isImageOnlyBlock(raw, extracted);
+      if (imageOnly) {
+        if (imageNodes.length === 1)
+          return imageNodes[0];
+        const container = new BoxRenderable(renderer, {
+          flexDirection: "column",
+          flexShrink: 0
+        });
+        for (const node of imageNodes)
+          container.add(node);
+        return container;
+      }
+      const base = blockCtx?.defaultRender?.();
+      const container = new BoxRenderable(renderer, {
+        flexDirection: "column",
+        flexShrink: 0
+      });
+      if (base)
+        container.add(base);
+      for (const node of imageNodes)
+        container.add(node);
+      return container;
     };
-    renderCodeBlock.codeBlockOnly = true;
-    return renderCodeBlock;
+    if (!needsNonCodeBlocks) {
+      renderBlock.codeBlockOnly = true;
+    }
+    return renderBlock;
   });
   createEffect(() => {
     const target = markdownEl();
@@ -2017,7 +2394,7 @@ function Viewer(props) {
     _$setProp(_el$16, "fg", "#484f58");
     _$insert(_el$16, (() => {
       var _c$ = _$memo(() => content()?.kind === "markdown");
-      return () => _c$() ? `\u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 +/- zoom \xB7 r ${rawDiagrams() ? "diagrams" : "raw"} \xB7 f full \xB7 o open \xB7 esc close` : "\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close";
+      return () => _c$() ? `\u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 +/- zoom \xB7 r ${rawDiagrams() ? "rich" : "raw"} \xB7 f full \xB7 o open \xB7 esc close` : "\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close";
     })());
     return _el$;
   })();

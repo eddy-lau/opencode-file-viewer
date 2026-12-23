@@ -4,10 +4,12 @@ import path from "node:path"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
 import {
+  BoxRenderable,
   ImageRenderable,
   SyntaxStyle,
   TextRenderable,
   resolveImageRenderProtocol,
+  type Renderable,
   type ScrollBoxRenderable,
 } from "@opentui/core"
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
@@ -21,9 +23,15 @@ import {
   renderDiagramToSvg,
   renderSvgToPngSync,
 } from "./lib/diagram"
+import {
+  computeInlineImageCellSize,
+  extractMarkdownImages,
+  isImageOnlyBlock,
+  markdownHasInlineSvgHtml,
+} from "./lib/markdown-images"
 import { registerGrammars } from "./lib/grammars"
 import { installLocalLinkClickInterceptor } from "./lib/local-link"
-import type { ViewContent } from "./handlers/types"
+import type { InlineMarkdownImage, ViewContent } from "./handlers/types"
 
 const PANEL_NAME = "fileviewer.view"
 const COMMAND_PREFIX = "fileviewer."
@@ -444,6 +452,12 @@ function Viewer(props: { panel: PanelInput }) {
 
   const markdownRenderBlock = createMemo(() => {
     if (rawDiagrams()) return undefined
+    const loaded = content()
+    const images: ReadonlyMap<string, InlineMarkdownImage> | undefined =
+      loaded?.kind === "markdown" ? loaded.images : undefined
+    const hasInlineSvg = loaded?.kind === "markdown" && markdownHasInlineSvgHtml(loaded.content)
+    const needsNonCodeBlocks = Boolean((images && images.size > 0) || hasInlineSvg)
+
     const panelWidth = props.panel.width
     const zoom = diagramZoom()
     const themeMode = context.themeMode === "light" ? "light" : "dark"
@@ -454,18 +468,71 @@ function Viewer(props: { panel: PanelInput }) {
     const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasResolution)
     const supportsPixelImages = protocol !== "blocks"
     const background = themeMode === "light" ? "#ffffff" : "#11161d"
+    const mutedFg = themeMode === "light" ? "#57606a" : "#8b949e"
 
-    // Works across both @opentui/core 0.9+ (renderBlock: block.kind === "code")
-    // and 0.6.x (renderNode: token.type === "code").
-    const renderCodeBlock = (block: { kind?: string; type?: string; lang?: string; text?: string }) => {
-      if (block.kind !== "code" && block.type !== "code") return undefined
-      const lang = (block.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase()
-      if (!lang || !isDiagramLanguage(lang)) return undefined
-      const source = block.text ?? ""
-      if (!source.trim()) return undefined
+    // Works across both @opentui/core 0.9+ (renderBlock: block.kind)
+    // and 0.6.x (renderNode: token.type).
+    const renderBlock = (
+      block: { kind?: string; type?: string; lang?: string; text?: string; raw?: string },
+      blockCtx?: { defaultRender?: () => Renderable | null },
+    ): Renderable | undefined => {
+      const kind = block.kind ?? block.type
 
-      if (supportsPixelImages) {
-        const rendered = renderDiagramToSvg(lang, source, themeMode)
+      if (kind === "code") {
+        const lang = (block.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase()
+        if (!lang || !isDiagramLanguage(lang)) return undefined
+        const source = block.text ?? ""
+        if (!source.trim()) return undefined
+
+        if (supportsPixelImages) {
+          const rendered = renderDiagramToSvg(lang, source, themeMode)
+          if (rendered) {
+            const png = renderSvgToPngSync(rendered.svg, { maxWidth: 2400, background })
+            if (png) {
+              const size = computeDiagramCellSize({
+                svgWidth: rendered.width,
+                svgHeight: rendered.height,
+                panelWidth,
+                terminalWidth: renderer.terminalWidth,
+                terminalHeight: renderer.terminalHeight,
+                resolution: renderer.resolution,
+                zoom,
+              })
+              return new ImageRenderable(renderer, {
+                source: png.path,
+                fit: "fit",
+                protocol: "auto",
+                flexShrink: 0,
+                width: size.width,
+                height: size.height,
+                marginTop: 1,
+                marginBottom: 1,
+              })
+            }
+          }
+        }
+
+        const ascii = renderDiagramAscii(lang, source)
+        if (ascii) {
+          return new TextRenderable(renderer, {
+            content: ascii,
+            fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
+            flexShrink: 0,
+            wrapMode: "none",
+            marginTop: 1,
+            marginBottom: 1,
+          })
+        }
+        return undefined
+      }
+
+      if (kind !== "paragraph" && kind !== "html") return undefined
+      const raw = block.raw ?? ""
+      if (!raw) return undefined
+
+      // Raw inline <svg>...</svg> HTML block
+      if (kind === "html" && /<svg\b/i.test(raw) && supportsPixelImages) {
+        const rendered = renderDiagramToSvg("svg", raw, themeMode)
         if (rendered) {
           const png = renderSvgToPngSync(rendered.svg, { maxWidth: 2400, background })
           if (png) {
@@ -492,21 +559,87 @@ function Viewer(props: { panel: PanelInput }) {
         }
       }
 
-      const ascii = renderDiagramAscii(lang, source)
-      if (ascii) {
-        return new TextRenderable(renderer, {
-          content: ascii,
-          fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
-          flexShrink: 0,
-          wrapMode: "none",
-          marginTop: 1,
-          marginBottom: 1,
-        })
+      if (!images || images.size === 0) return undefined
+      const extracted = extractMarkdownImages(raw)
+      if (extracted.length === 0) return undefined
+
+      const matched = extracted
+        .map((item) => ({ item, resolved: images.get(item.src) }))
+        .filter((entry): entry is { item: (typeof extracted)[number]; resolved: InlineMarkdownImage } =>
+          Boolean(entry.resolved),
+        )
+      if (matched.length === 0) return undefined
+
+      const imageNodes: Renderable[] = []
+      for (const { item, resolved } of matched) {
+        if (supportsPixelImages) {
+          const size = computeInlineImageCellSize({
+            imageWidth: resolved.width,
+            imageHeight: resolved.height,
+            panelWidth,
+            terminalWidth: renderer.terminalWidth,
+            terminalHeight: renderer.terminalHeight,
+            resolution: renderer.resolution,
+            htmlWidth: item.htmlWidth,
+            zoom,
+          })
+          imageNodes.push(
+            new ImageRenderable(renderer, {
+              source: resolved.path,
+              fit: "fit",
+              protocol: "auto",
+              flexShrink: 0,
+              width: size.width,
+              height: size.height,
+              marginTop: 1,
+              marginBottom: item.alt ? 0 : 1,
+            }),
+          )
+          if (item.alt) {
+            imageNodes.push(
+              new TextRenderable(renderer, {
+                content: item.alt,
+                fg: mutedFg,
+                flexShrink: 0,
+                marginBottom: 1,
+              }),
+            )
+          }
+        } else {
+          const filename = path.basename(resolved.originalPath)
+          const label = item.alt ? `[image: ${item.alt} — ${filename}]` : `[image: ${filename}]`
+          imageNodes.push(
+            new TextRenderable(renderer, {
+              content: label,
+              fg: mutedFg,
+              flexShrink: 0,
+              marginTop: 1,
+              marginBottom: 1,
+            }),
+          )
+        }
       }
-      return undefined
+
+      const imageOnly = matched.length === extracted.length && isImageOnlyBlock(raw, extracted)
+      if (imageOnly) {
+        if (imageNodes.length === 1) return imageNodes[0]
+        const container = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0 })
+        for (const node of imageNodes) container.add(node)
+        return container
+      }
+
+      // Mixed prose + inline image(s): preserve native prose renderable above the images.
+      const base = blockCtx?.defaultRender?.()
+      const container = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0 })
+      if (base) container.add(base)
+      for (const node of imageNodes) container.add(node)
+      return container
     }
-    ;(renderCodeBlock as { codeBlockOnly?: boolean }).codeBlockOnly = true
-    return renderCodeBlock
+
+    if (!needsNonCodeBlocks) {
+      ;(renderBlock as { codeBlockOnly?: boolean }).codeBlockOnly = true
+    }
+    return renderBlock
   })
 
   // Attach renderBlock (@opentui/core 0.9+) / renderNode (0.6.x) reactively.
@@ -598,7 +731,7 @@ function Viewer(props: { panel: PanelInput }) {
         </Show>
         <text fg="#484f58">
           {content()?.kind === "markdown"
-            ? `↑↓/j-k scroll · pgup/dn · +/- zoom · r ${rawDiagrams() ? "diagrams" : "raw"} · f full · o open · esc close`
+            ? `↑↓/j-k scroll · pgup/dn · +/- zoom · r ${rawDiagrams() ? "rich" : "raw"} · f full · o open · esc close`
             : "←→ page · ↑↓/j-k scroll · pgup/dn · f full · o open · esc close"}
         </text>
       </box>

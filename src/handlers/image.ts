@@ -34,7 +34,7 @@ export const imageHandler: ViewerHandler = {
     if (ext !== undefined && NATIVE.has(ext)) return { kind: "image", path }
     const longEdge = target?.longEdge ?? FALLBACK_LONG_EDGE
     if (ext === "gif") return await gifFrames(path)
-    return { kind: "image", path: await decodedPng(path, longEdge) }
+    return { kind: "image", path: (await decodeImageToPng(path, longEdge)).path }
   },
 }
 
@@ -46,30 +46,82 @@ function frameFile(dir: string, index: number): string {
   return `${dir}/frame-${String(index + 1).padStart(4, "0")}.png`
 }
 
-async function decodedPng(file: string, longEdge: number): Promise<string> {
+/** Reads PNG width/height directly from the 24-byte IHDR header. */
+export function readPngDimensions(buf: Uint8Array): { width: number; height: number } | null {
+  if (
+    buf.byteLength < 24 ||
+    buf[0] !== 0x89 ||
+    buf[1] !== 0x50 ||
+    buf[2] !== 0x4e ||
+    buf[3] !== 0x47
+  ) {
+    return null
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  const width = view.getUint32(16, false)
+  const height = view.getUint32(20, false)
+  return width > 0 && height > 0 ? { width, height } : null
+}
+
+/**
+ * Decodes JPEG/BMP/TIFF via mupdf into a cached PNG (capped at `longEdge`),
+ * returning the cached PNG path and pixel dimensions.
+ */
+export async function decodeImageToPng(
+  file: string,
+  longEdge = FALLBACK_LONG_EDGE,
+): Promise<{ path: string; width: number; height: number }> {
   const key = await fileKey(file)
   const cached = await cachedFile(key, "decoded.png")
-  if (cached) return cached
+  if (cached) {
+    const dims = readPngDimensions(new Uint8Array(await readFile(cached)))
+    if (dims) return { path: cached, ...dims }
+  }
   void pruneCache()
 
   const image = new mupdf.Image(await readFile(file))
   try {
     const pixmap = image.toPixmap()
     try {
-      const natural = Math.max(pixmap.getWidth(), pixmap.getHeight()) || longEdge
-      const data = natural > longEdge
-        ? await renderScaledPng(
-            image,
-            Math.round((pixmap.getWidth() * longEdge) / natural),
-            Math.round((pixmap.getHeight() * longEdge) / natural),
-          )
-        : pixmap.asPNG()
-      return await writeCacheFile(key, "decoded.png", data)
+      const naturalW = pixmap.getWidth()
+      const naturalH = pixmap.getHeight()
+      const natural = Math.max(naturalW, naturalH) || longEdge
+      const width = natural > longEdge ? Math.max(1, Math.round((naturalW * longEdge) / natural)) : naturalW
+      const height = natural > longEdge ? Math.max(1, Math.round((naturalH * longEdge) / natural)) : naturalH
+      const data = natural > longEdge ? await renderScaledPng(image, width, height) : pixmap.asPNG()
+      const outPath = await writeCacheFile(key, "decoded.png", data)
+      return { path: outPath, width, height }
     } finally {
       pixmap.destroy()
     }
   } finally {
     image.destroy()
+  }
+}
+
+/** Decodes frame 0 of a GIF into a cached PNG for static inline previews. */
+export async function decodeGifFirstFrame(
+  file: string,
+): Promise<{ path: string; width: number; height: number }> {
+  const key = await fileKey(file)
+  const cached = await cachedFile(key, "frame-0001.png")
+  if (cached) {
+    const dims = readPngDimensions(new Uint8Array(await readFile(cached)))
+    if (dims) return { path: cached, ...dims }
+  }
+  void pruneCache()
+  const reader = new GifReader(new Uint8Array(await readFile(file)))
+  if (reader.numFrames() === 0) throw new Error("GIF has no frames")
+  const { width, height } = reader
+  const pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, width, height], true)
+  try {
+    const pixels = new Uint8ClampedArray(width * height * 4)
+    reader.decodeAndBlitFrameRGBA(0, pixels)
+    pixmap.getPixels().set(pixels)
+    const outPath = await writeCacheFile(key, "frame-0001.png", pixmap.asPNG())
+    return { path: outPath, width, height }
+  } finally {
+    pixmap.destroy()
   }
 }
 
