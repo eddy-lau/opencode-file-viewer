@@ -308,6 +308,22 @@ describe("installLocalLinkClickInterceptor", () => {
     expect(rightClickMock.forwarded.map((e) => e.type)).toEqual(["down", "up"])
   })
 
+  test("falls back to getFallbackBaseDirs for relative links inside nested viewed files", () => {
+    const opened: ResolvedLocalLink[] = []
+    const { renderer } = createMockRenderer({ linkUrl: "foo.md" })
+    const uninstall = installLocalLinkClickInterceptor(renderer, {
+      getBaseDir: () => tmpRoot,
+      getFallbackBaseDirs: () => [docsDir],
+      onOpen: (resolved) => opened.push(resolved),
+    })
+
+    renderer.sendMouseEvent({}, { type: "down", button: 0, x: 2, y: 2 })
+    renderer.sendMouseEvent({}, { type: "up", button: 0, x: 2, y: 2 })
+
+    expect(opened).toEqual([{ path: fooMd }])
+    uninstall()
+  })
+
   test("handles missing renderer methods gracefully", () => {
     const cleanupNull = installLocalLinkClickInterceptor(null, {
       getBaseDir: () => tmpRoot,

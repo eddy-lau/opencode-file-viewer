@@ -213,6 +213,8 @@ export function installLocalLinkClickInterceptor(
   rawRenderer: unknown,
   options: {
     getBaseDir: () => string | undefined
+    /** Optional ordered list of fallback base directories (e.g. active viewed file's dir). */
+    getFallbackBaseDirs?: () => readonly (string | undefined)[]
     onOpen: (resolved: ResolvedLocalLink) => void
   },
 ): () => void {
@@ -269,7 +271,14 @@ export function installLocalLinkClickInterceptor(
         }
 
         if (typeof url === "string" && url.length > 0) {
-          const resolved = resolveLocalLinkPath(url, options.getBaseDir())
+          let resolved = resolveLocalLinkPath(url, options.getBaseDir())
+          if (!resolved && options.getFallbackBaseDirs) {
+            for (const dir of options.getFallbackBaseDirs()) {
+              if (!dir) continue
+              resolved = resolveLocalLinkPath(url, dir)
+              if (resolved) break
+            }
+          }
           if (resolved) {
             if (isClickStartOnly && typeof renderer!.clearSelection === "function") {
               try {

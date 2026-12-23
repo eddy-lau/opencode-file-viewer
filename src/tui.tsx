@@ -30,6 +30,7 @@ import {
   markdownHasInlineSvgHtml,
 } from "./lib/markdown-images"
 import { registerGrammars } from "./lib/grammars"
+import { NavigationHistory } from "./lib/history"
 import { installLocalLinkClickInterceptor } from "./lib/local-link"
 import type { InlineMarkdownImage, ViewContent } from "./handlers/types"
 
@@ -62,7 +63,12 @@ async function requestOpen(context: ReturnType<typeof usePlugin>, file: string):
     context.ui.toast.show({ title: "File viewer", message: `${file}: not found`, variant: "error" })
     return
   }
-  setCurrentFile(file)
+  const resolved = path.resolve(file)
+  saveActiveViewport?.()
+  history.push(resolved)
+  pendingRestore = undefined
+  setHistoryTick((n) => n + 1)
+  setCurrentFile(resolved)
   const opened = context.ui.panel.open(PANEL_NAME)
   if (!opened) {
     context.ui.toast.show({
@@ -136,6 +142,10 @@ export default Plugin.define({
     // so they open inline instead of triggering OpenCode's HTTP-only browser toast.
     const uninstallLinkInterceptor = installLocalLinkClickInterceptor(context.renderer, {
       getBaseDir: () => context.location?.directory,
+      getFallbackBaseDirs: () => {
+        const active = currentFile()
+        return active ? [path.dirname(active)] : []
+      },
       onOpen: (resolved) => {
         void requestOpen(context, resolved.path)
       },
@@ -157,8 +167,12 @@ export default Plugin.define({
   },
 })
 
-/** Cross-setup handoff: the /view command sets it, the panel component reads it. */
+/** Cross-setup handoff: the /view command and link clicks set it, the panel reads it. */
+const history = new NavigationHistory()
 const [currentFile, setCurrentFile] = createSignal<string>()
+const [historyTick, setHistoryTick] = createSignal(0)
+let pendingRestore: { scrollTop?: number; page?: number } | undefined
+let saveActiveViewport: (() => void) | undefined
 
 function Viewer(props: { panel: PanelInput }) {
   const context = usePlugin()
@@ -177,6 +191,39 @@ function Viewer(props: { panel: PanelInput }) {
   let scrollbox: ScrollBoxRenderable | undefined
   let style: SyntaxStyle | undefined
   let loadSeq = 0
+
+  const canGoBack = () => {
+    historyTick()
+    return history.canGoBack
+  }
+  const canGoForward = () => {
+    historyTick()
+    return history.canGoForward
+  }
+
+  function snapshotViewport(): void {
+    history.saveState({
+      scrollTop: scrollbox?.scrollTop,
+      page: isPaged() ? page() : undefined,
+    })
+  }
+
+  function navigateHistory(direction: "back" | "forward"): void {
+    snapshotViewport()
+    const entry = direction === "back" ? history.back() : history.forward()
+    if (!entry) return
+    pendingRestore = { scrollTop: entry.scrollTop, page: entry.page }
+    setHistoryTick((n) => n + 1)
+    setCurrentFile(entry.path)
+  }
+
+  function goBack(): void {
+    navigateHistory("back")
+  }
+
+  function goForward(): void {
+    navigateHistory("forward")
+  }
 
   onMount(() => {
     // SyntaxStyle is a native resource owned by the host scene.
@@ -219,7 +266,9 @@ function Viewer(props: { panel: PanelInput }) {
       },
       context.renderer.nativeScene,
     )
+    saveActiveViewport = snapshotViewport
     onCleanup(() => {
+      if (saveActiveViewport === snapshotViewport) saveActiveViewport = undefined
       void context.renderer.idle().then(() => style?.destroy())
     })
 
@@ -292,6 +341,13 @@ function Viewer(props: { panel: PanelInput }) {
           bind: "shift+g",
           run: () => scrollbox?.scrollBy(Number.MAX_SAFE_INTEGER),
         },
+        { id: `${COMMAND_PREFIX}history.back`, title: "Back", bind: "b", run: goBack },
+        { id: `${COMMAND_PREFIX}history.back.bs`, title: "Back", bind: "backspace", run: goBack },
+        { id: `${COMMAND_PREFIX}history.back.bracket`, title: "Back", bind: "[", run: goBack },
+        { id: `${COMMAND_PREFIX}history.back.alt`, title: "Back", bind: "alt+left", run: goBack },
+        { id: `${COMMAND_PREFIX}history.forward`, title: "Forward", bind: "shift+b", run: goForward },
+        { id: `${COMMAND_PREFIX}history.forward.bracket`, title: "Forward", bind: "]", run: goForward },
+        { id: `${COMMAND_PREFIX}history.forward.alt`, title: "Forward", bind: "alt+right", run: goForward },
         { id: `${COMMAND_PREFIX}fullscreen`, title: "Toggle fullscreen", bind: "f", run: () => props.panel.toggleFullscreen() },
         {
           id: `${COMMAND_PREFIX}diagrams.raw`,
@@ -356,6 +412,8 @@ function Viewer(props: { panel: PanelInput }) {
 
   async function loadFile(file: string | undefined): Promise<void> {
     const seq = ++loadSeq
+    const restore = pendingRestore
+    pendingRestore = undefined
     if (!file) {
       setContent(undefined)
       setHandlerId("")
@@ -391,8 +449,23 @@ function Viewer(props: { panel: PanelInput }) {
       if (seq !== loadSeq) return
       setContent(loaded)
       const count = loaded.kind === "pages" ? loaded.count : loaded.kind === "animation" ? loaded.frames.length : undefined
-      if (count !== undefined) setPageCount(count)
+      if (count !== undefined) {
+        setPageCount(count)
+        if (restore?.page !== undefined && count > 0) {
+          setPage(Math.min(Math.max(0, restore.page), count - 1))
+        }
+      }
       setStatus("ready")
+      if (
+        (loaded.kind === "markdown" || loaded.kind === "code") &&
+        restore?.scrollTop !== undefined &&
+        restore.scrollTop > 0
+      ) {
+        const targetTop = restore.scrollTop
+        queueMicrotask(() => {
+          if (seq === loadSeq) scrollbox?.scrollTo(targetTop)
+        })
+      }
     } catch (cause) {
       if (seq !== loadSeq) return
       setStatus("error")
@@ -721,7 +794,29 @@ function Viewer(props: { panel: PanelInput }) {
           </Match>
         </Switch>
       </box>
-      <box flexDirection="row" gap={2}>
+      <box flexDirection="row" gap={2} paddingLeft={1}>
+        <Show when={canGoBack() || canGoForward()}>
+          <box flexDirection="row" gap={1}>
+            <text
+              fg={canGoBack() ? "#58a6ff" : "#484f58"}
+              selectable={false}
+              onMouseUp={(event) => {
+                if (event.button === 0 && canGoBack()) goBack()
+              }}
+            >
+              {"[←]"}
+            </text>
+            <text
+              fg={canGoForward() ? "#58a6ff" : "#484f58"}
+              selectable={false}
+              onMouseUp={(event) => {
+                if (event.button === 0 && canGoForward()) goForward()
+              }}
+            >
+              {"[→]"}
+            </text>
+          </box>
+        </Show>
         <text fg="#8b949e">{fileLabel()}</text>
         <Show when={handlerId()}>
           <text fg="#58a6ff">{handlerId()}</text>
@@ -731,8 +826,8 @@ function Viewer(props: { panel: PanelInput }) {
         </Show>
         <text fg="#484f58">
           {content()?.kind === "markdown"
-            ? `↑↓/j-k scroll · pgup/dn · +/- zoom · r ${rawDiagrams() ? "rich" : "raw"} · f full · o open · esc close`
-            : "←→ page · ↑↓/j-k scroll · pgup/dn · f full · o open · esc close"}
+            ? `${canGoBack() || canGoForward() ? "b/[/] hist · " : ""}↑↓/j-k scroll · pgup/dn · +/- zoom · r ${rawDiagrams() ? "rich" : "raw"} · f full · o open · esc close`
+            : `${canGoBack() || canGoForward() ? "b/[/] hist · " : ""}←→ page · ↑↓/j-k scroll · pgup/dn · f full · o open · esc close`}
         </text>
       </box>
     </box>

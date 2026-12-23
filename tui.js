@@ -1,5 +1,6 @@
 // @bun
 // src/tui.tsx
+import { createTextNode as _$createTextNode } from "@opentui/solid";
 import { use as _$use } from "@opentui/solid";
 import { effect as _$effect } from "@opentui/solid";
 import { insertNode as _$insertNode } from "@opentui/solid";
@@ -10,7 +11,7 @@ import { createElement as _$createElement } from "@opentui/solid";
 import { createComponent as _$createComponent } from "@opentui/solid";
 import { readdir as readdir2, stat as stat6 } from "fs/promises";
 import os4 from "os";
-import path7 from "path";
+import path8 from "path";
 import { Plugin, usePlugin } from "@opencode/plugin/tui";
 import { BoxRenderable, ImageRenderable, SyntaxStyle, TextRenderable, resolveImageRenderProtocol } from "@opentui/core";
 import { Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
@@ -1143,7 +1144,16 @@ function installLocalLinkClickInterceptor(rawRenderer, options) {
           url = null;
         }
         if (typeof url === "string" && url.length > 0) {
-          const resolved = resolveLocalLinkPath(url, options.getBaseDir());
+          let resolved = resolveLocalLinkPath(url, options.getBaseDir());
+          if (!resolved && options.getFallbackBaseDirs) {
+            for (const dir of options.getFallbackBaseDirs()) {
+              if (!dir)
+                continue;
+              resolved = resolveLocalLinkPath(url, dir);
+              if (resolved)
+                break;
+            }
+          }
           if (resolved) {
             if (isClickStartOnly && typeof renderer.clearSelection === "function") {
               try {
@@ -1522,14 +1532,81 @@ function registerGrammars(pluginDirectory) {
   })));
 }
 
+// src/lib/history.ts
+import path7 from "path";
+var DEFAULT_MAX_ENTRIES = 100;
+
+class NavigationHistory {
+  entries = [];
+  index = -1;
+  maxEntries;
+  constructor(maxEntries = DEFAULT_MAX_ENTRIES) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+  get current() {
+    return this.index >= 0 ? this.entries[this.index] : undefined;
+  }
+  get canGoBack() {
+    return this.index > 0;
+  }
+  get canGoForward() {
+    return this.index >= 0 && this.index < this.entries.length - 1;
+  }
+  get length() {
+    return this.entries.length;
+  }
+  get position() {
+    return this.index;
+  }
+  saveState(state) {
+    const active = this.current;
+    if (!active)
+      return;
+    if (state.scrollTop !== undefined)
+      active.scrollTop = Math.max(0, state.scrollTop);
+    if (state.page !== undefined)
+      active.page = Math.max(0, state.page);
+  }
+  push(file) {
+    const resolved = path7.resolve(file);
+    if (this.current?.path === resolved)
+      return false;
+    if (this.index < this.entries.length - 1) {
+      this.entries = this.entries.slice(0, this.index + 1);
+    }
+    this.entries.push({ path: resolved });
+    if (this.entries.length > this.maxEntries) {
+      this.entries.shift();
+    }
+    this.index = this.entries.length - 1;
+    return true;
+  }
+  back() {
+    if (!this.canGoBack)
+      return;
+    this.index -= 1;
+    return this.entries[this.index];
+  }
+  forward() {
+    if (!this.canGoForward)
+      return;
+    this.index += 1;
+    return this.entries[this.index];
+  }
+  clear() {
+    this.entries = [];
+    this.index = -1;
+  }
+}
+
 // src/tui.tsx
 var PANEL_NAME = "fileviewer.view";
 var COMMAND_PREFIX = "fileviewer.";
 registerGrammars(import.meta.dir);
 ensureDiagramRendererReady();
 function expandPath(raw, base) {
-  const expanded = raw.startsWith("~") ? path7.join(os4.homedir(), raw.slice(1)) : raw;
-  return path7.resolve(base ?? process.cwd(), expanded);
+  const expanded = raw.startsWith("~") ? path8.join(os4.homedir(), raw.slice(1)) : raw;
+  return path8.resolve(base ?? process.cwd(), expanded);
 }
 async function isFile(file) {
   try {
@@ -1547,7 +1624,12 @@ async function requestOpen(context, file) {
     });
     return;
   }
-  setCurrentFile(file);
+  const resolved = path8.resolve(file);
+  saveActiveViewport?.();
+  history.push(resolved);
+  pendingRestore = undefined;
+  setHistoryTick((n) => n + 1);
+  setCurrentFile(resolved);
   const opened = context.ui.panel.open(PANEL_NAME);
   if (!opened) {
     context.ui.toast.show({
@@ -1569,7 +1651,7 @@ async function pickFile(directory, context) {
     return ext !== undefined && knownExtensions.includes(ext);
   }).slice(0, 500).sort((a, b) => a.name.localeCompare(b.name)).map((entry) => ({
     title: entry.name,
-    value: path7.join(dir, entry.name)
+    value: path8.join(dir, entry.name)
   }));
   if (options.length === 0) {
     context.ui.toast.show({
@@ -1625,6 +1707,10 @@ var tui_default = Plugin.define({
     });
     const uninstallLinkInterceptor = installLocalLinkClickInterceptor(context.renderer, {
       getBaseDir: () => context.location?.directory,
+      getFallbackBaseDirs: () => {
+        const active = currentFile();
+        return active ? [path8.dirname(active)] : [];
+      },
       onOpen: (resolved) => {
         requestOpen(context, resolved.path);
       }
@@ -1644,7 +1730,11 @@ var tui_default = Plugin.define({
     };
   }
 });
+var history = new NavigationHistory;
 var [currentFile, setCurrentFile] = createSignal();
+var [historyTick, setHistoryTick] = createSignal(0);
+var pendingRestore;
+var saveActiveViewport;
 function Viewer(props) {
   const context = usePlugin();
   const [status, setStatus] = createSignal("loading");
@@ -1662,6 +1752,38 @@ function Viewer(props) {
   let scrollbox;
   let style;
   let loadSeq = 0;
+  const canGoBack = () => {
+    historyTick();
+    return history.canGoBack;
+  };
+  const canGoForward = () => {
+    historyTick();
+    return history.canGoForward;
+  };
+  function snapshotViewport() {
+    history.saveState({
+      scrollTop: scrollbox?.scrollTop,
+      page: isPaged() ? page() : undefined
+    });
+  }
+  function navigateHistory(direction) {
+    snapshotViewport();
+    const entry = direction === "back" ? history.back() : history.forward();
+    if (!entry)
+      return;
+    pendingRestore = {
+      scrollTop: entry.scrollTop,
+      page: entry.page
+    };
+    setHistoryTick((n) => n + 1);
+    setCurrentFile(entry.path);
+  }
+  function goBack() {
+    navigateHistory("back");
+  }
+  function goForward() {
+    navigateHistory("forward");
+  }
   onMount(() => {
     style = SyntaxStyle.fromStyles({
       default: {
@@ -1775,7 +1897,10 @@ function Viewer(props) {
         underline: true
       }
     }, context.renderer.nativeScene);
+    saveActiveViewport = snapshotViewport;
     onCleanup(() => {
+      if (saveActiveViewport === snapshotViewport)
+        saveActiveViewport = undefined;
       context.renderer.idle().then(() => style?.destroy());
     });
     context.keymap.layer(() => ({
@@ -1868,6 +1993,41 @@ function Viewer(props) {
         bind: "shift+g",
         run: () => scrollbox?.scrollBy(Number.MAX_SAFE_INTEGER)
       }, {
+        id: `${COMMAND_PREFIX}history.back`,
+        title: "Back",
+        bind: "b",
+        run: goBack
+      }, {
+        id: `${COMMAND_PREFIX}history.back.bs`,
+        title: "Back",
+        bind: "backspace",
+        run: goBack
+      }, {
+        id: `${COMMAND_PREFIX}history.back.bracket`,
+        title: "Back",
+        bind: "[",
+        run: goBack
+      }, {
+        id: `${COMMAND_PREFIX}history.back.alt`,
+        title: "Back",
+        bind: "alt+left",
+        run: goBack
+      }, {
+        id: `${COMMAND_PREFIX}history.forward`,
+        title: "Forward",
+        bind: "shift+b",
+        run: goForward
+      }, {
+        id: `${COMMAND_PREFIX}history.forward.bracket`,
+        title: "Forward",
+        bind: "]",
+        run: goForward
+      }, {
+        id: `${COMMAND_PREFIX}history.forward.alt`,
+        title: "Forward",
+        bind: "alt+right",
+        run: goForward
+      }, {
         id: `${COMMAND_PREFIX}fullscreen`,
         title: "Toggle fullscreen",
         bind: "f",
@@ -1936,6 +2096,8 @@ function Viewer(props) {
   });
   async function loadFile(file) {
     const seq = ++loadSeq;
+    const restore = pendingRestore;
+    pendingRestore = undefined;
     if (!file) {
       setContent(undefined);
       setHandlerId("");
@@ -1947,7 +2109,7 @@ function Viewer(props) {
       setError("no file selected \u2014 use /view <path>");
       return;
     }
-    setFileLabel(path7.basename(file));
+    setFileLabel(path8.basename(file));
     setStatus("loading");
     setContent(undefined);
     setError("");
@@ -1971,9 +2133,20 @@ function Viewer(props) {
         return;
       setContent(loaded);
       const count = loaded.kind === "pages" ? loaded.count : loaded.kind === "animation" ? loaded.frames.length : undefined;
-      if (count !== undefined)
+      if (count !== undefined) {
         setPageCount(count);
+        if (restore?.page !== undefined && count > 0) {
+          setPage(Math.min(Math.max(0, restore.page), count - 1));
+        }
+      }
       setStatus("ready");
+      if ((loaded.kind === "markdown" || loaded.kind === "code") && restore?.scrollTop !== undefined && restore.scrollTop > 0) {
+        const targetTop = restore.scrollTop;
+        queueMicrotask(() => {
+          if (seq === loadSeq)
+            scrollbox?.scrollTo(targetTop);
+        });
+      }
     } catch (cause) {
       if (seq !== loadSeq)
         return;
@@ -2168,7 +2341,7 @@ function Viewer(props) {
             }));
           }
         } else {
-          const filename = path7.basename(resolved.originalPath);
+          const filename = path8.basename(resolved.originalPath);
           const label = item.alt ? `[image: ${item.alt} \u2014 ${filename}]` : `[image: ${filename}]`;
           imageNodes.push(new TextRenderable(renderer, {
             content: label,
@@ -2226,7 +2399,7 @@ function Viewer(props) {
     return;
   };
   return (() => {
-    var _el$ = _$createElement("box"), _el$2 = _$createElement("box"), _el$12 = _$createElement("box"), _el$13 = _$createElement("text"), _el$16 = _$createElement("text");
+    var _el$ = _$createElement("box"), _el$2 = _$createElement("box"), _el$12 = _$createElement("box"), _el$18 = _$createElement("text"), _el$21 = _$createElement("text");
     _$insertNode(_el$, _el$2);
     _$insertNode(_el$, _el$12);
     _$setProp(_el$, "flexDirection", "column");
@@ -2295,14 +2468,14 @@ function Viewer(props) {
               },
               get fallback() {
                 return (() => {
-                  var _el$17 = _$createElement("box"), _el$18 = _$createElement("text");
-                  _$insertNode(_el$17, _el$18);
-                  _$setProp(_el$17, "justifyContent", "center");
-                  _$setProp(_el$17, "alignItems", "center");
-                  _$setProp(_el$17, "flexGrow", 1);
-                  _$setProp(_el$18, "fg", "#8b949e");
-                  _$insert(_el$18, () => pageBusy() ? "rendering page\u2026" : "");
-                  return _el$17;
+                  var _el$22 = _$createElement("box"), _el$23 = _$createElement("text");
+                  _$insertNode(_el$22, _el$23);
+                  _$setProp(_el$22, "justifyContent", "center");
+                  _$setProp(_el$22, "alignItems", "center");
+                  _$setProp(_el$22, "flexGrow", 1);
+                  _$setProp(_el$23, "fg", "#8b949e");
+                  _$insert(_el$23, () => pageBusy() ? "rendering page\u2026" : "");
+                  return _el$22;
                 })();
               },
               get children() {
@@ -2363,38 +2536,73 @@ function Viewer(props) {
         })];
       }
     }));
-    _$insertNode(_el$12, _el$13);
-    _$insertNode(_el$12, _el$16);
+    _$insertNode(_el$12, _el$18);
+    _$insertNode(_el$12, _el$21);
     _$setProp(_el$12, "flexDirection", "row");
     _$setProp(_el$12, "gap", 2);
-    _$setProp(_el$13, "fg", "#8b949e");
-    _$insert(_el$13, fileLabel);
+    _$setProp(_el$12, "paddingLeft", 1);
+    _$insert(_el$12, _$createComponent(Show, {
+      get when() {
+        return canGoBack() || canGoForward();
+      },
+      get children() {
+        var _el$13 = _$createElement("box"), _el$14 = _$createElement("text"), _el$16 = _$createElement("text");
+        _$insertNode(_el$13, _el$14);
+        _$insertNode(_el$13, _el$16);
+        _$setProp(_el$13, "flexDirection", "row");
+        _$setProp(_el$13, "gap", 1);
+        _$insertNode(_el$14, _$createTextNode(`[\u2190]`));
+        _$setProp(_el$14, "selectable", false);
+        _$setProp(_el$14, "onMouseUp", (event) => {
+          if (event.button === 0 && canGoBack())
+            goBack();
+        });
+        _$insertNode(_el$16, _$createTextNode(`[\u2192]`));
+        _$setProp(_el$16, "selectable", false);
+        _$setProp(_el$16, "onMouseUp", (event) => {
+          if (event.button === 0 && canGoForward())
+            goForward();
+        });
+        _$effect((_p$) => {
+          var _v$3 = canGoBack() ? "#58a6ff" : "#484f58", _v$4 = canGoForward() ? "#58a6ff" : "#484f58";
+          _v$3 !== _p$.e && (_p$.e = _$setProp(_el$14, "fg", _v$3, _p$.e));
+          _v$4 !== _p$.t && (_p$.t = _$setProp(_el$16, "fg", _v$4, _p$.t));
+          return _p$;
+        }, {
+          e: undefined,
+          t: undefined
+        });
+        return _el$13;
+      }
+    }), _el$18);
+    _$setProp(_el$18, "fg", "#8b949e");
+    _$insert(_el$18, fileLabel);
     _$insert(_el$12, _$createComponent(Show, {
       get when() {
         return handlerId();
       },
       get children() {
-        var _el$14 = _$createElement("text");
-        _$setProp(_el$14, "fg", "#58a6ff");
-        _$insert(_el$14, handlerId);
-        return _el$14;
+        var _el$19 = _$createElement("text");
+        _$setProp(_el$19, "fg", "#58a6ff");
+        _$insert(_el$19, handlerId);
+        return _el$19;
       }
-    }), _el$16);
+    }), _el$21);
     _$insert(_el$12, _$createComponent(Show, {
       get when() {
         return pageInfo();
       },
       get children() {
-        var _el$15 = _$createElement("text");
-        _$setProp(_el$15, "fg", "#f0f6fc");
-        _$insert(_el$15, pageInfo);
-        return _el$15;
+        var _el$20 = _$createElement("text");
+        _$setProp(_el$20, "fg", "#f0f6fc");
+        _$insert(_el$20, pageInfo);
+        return _el$20;
       }
-    }), _el$16);
-    _$setProp(_el$16, "fg", "#484f58");
-    _$insert(_el$16, (() => {
+    }), _el$21);
+    _$setProp(_el$21, "fg", "#484f58");
+    _$insert(_el$21, (() => {
       var _c$ = _$memo(() => content()?.kind === "markdown");
-      return () => _c$() ? `\u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 +/- zoom \xB7 r ${rawDiagrams() ? "rich" : "raw"} \xB7 f full \xB7 o open \xB7 esc close` : "\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close";
+      return () => _c$() ? `${canGoBack() || canGoForward() ? "b/[/] hist \xB7 " : ""}\u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 +/- zoom \xB7 r ${rawDiagrams() ? "rich" : "raw"} \xB7 f full \xB7 o open \xB7 esc close` : `${canGoBack() || canGoForward() ? "b/[/] hist \xB7 " : ""}\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close`;
     })());
     return _el$;
   })();
