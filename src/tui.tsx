@@ -32,6 +32,7 @@ import {
 import { registerGrammars } from "./lib/grammars"
 import { NavigationHistory } from "./lib/history"
 import { installLocalLinkClickInterceptor } from "./lib/local-link"
+import { createMouseNavigator } from "./lib/mouse-nav"
 import type { InlineMarkdownImage, ViewContent } from "./handlers/types"
 
 const PANEL_NAME = "fileviewer.view"
@@ -139,7 +140,7 @@ export default Plugin.define({
     })
 
     // Intercept left clicks on local file links (file://, relative, home, absolute)
-    // so they open inline instead of triggering OpenCode's HTTP-only browser toast.
+    // and hardware mouse Back/Forward side buttons while the viewer panel is open.
     const uninstallLinkInterceptor = installLocalLinkClickInterceptor(context.renderer, {
       getBaseDir: () => context.location?.directory,
       getFallbackBaseDirs: () => {
@@ -149,6 +150,9 @@ export default Plugin.define({
       onOpen: (resolved) => {
         void requestOpen(context, resolved.path)
       },
+      onBack: () => (context.ui.panel.current()?.name === PANEL_NAME ? (activeHistoryNav?.back() ?? false) : false),
+      onForward: () =>
+        context.ui.panel.current()?.name === PANEL_NAME ? (activeHistoryNav?.forward() ?? false) : false,
     })
 
     // Agent-side `view` tool → server RPC event → open the panel here.
@@ -173,6 +177,7 @@ const [currentFile, setCurrentFile] = createSignal<string>()
 const [historyTick, setHistoryTick] = createSignal(0)
 let pendingRestore: { scrollTop?: number; page?: number } | undefined
 let saveActiveViewport: (() => void) | undefined
+let activeHistoryNav: { back: () => boolean; forward: () => boolean } | undefined
 
 function Viewer(props: { panel: PanelInput }) {
   const context = usePlugin()
@@ -208,22 +213,42 @@ function Viewer(props: { panel: PanelInput }) {
     })
   }
 
-  function navigateHistory(direction: "back" | "forward"): void {
+  function navigateHistory(direction: "back" | "forward"): boolean {
     snapshotViewport()
     const entry = direction === "back" ? history.back() : history.forward()
-    if (!entry) return
+    if (!entry) return false
     pendingRestore = { scrollTop: entry.scrollTop, page: entry.page }
     setHistoryTick((n) => n + 1)
     setCurrentFile(entry.path)
+    return true
   }
 
-  function goBack(): void {
-    navigateHistory("back")
+  function goBack(): boolean {
+    return navigateHistory("back")
   }
 
-  function goForward(): void {
-    navigateHistory("forward")
+  function goForward(): boolean {
+    return navigateHistory("forward")
   }
+
+  function zoomIn(): void {
+    if (content()?.kind === "markdown") setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100))
+  }
+
+  function zoomOut(): void {
+    if (content()?.kind === "markdown") setDiagramZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))
+  }
+
+  const mouseNav = createMouseNavigator({
+    isPaged: () => isPaged(),
+    canZoom: () => content()?.kind === "markdown",
+    onBack: goBack,
+    onForward: goForward,
+    onPrevPage: () => setPage((p) => Math.max(0, p - 1)),
+    onNextPage: () => setPage((p) => p + 1),
+    onZoomIn: zoomIn,
+    onZoomOut: zoomOut,
+  })
 
   onMount(() => {
     // SyntaxStyle is a native resource owned by the host scene.
@@ -266,9 +291,12 @@ function Viewer(props: { panel: PanelInput }) {
       },
       context.renderer.nativeScene,
     )
+    const historyNav = { back: goBack, forward: goForward }
     saveActiveViewport = snapshotViewport
+    activeHistoryNav = historyNav
     onCleanup(() => {
       if (saveActiveViewport === snapshotViewport) saveActiveViewport = undefined
+      if (activeHistoryNav === historyNav) activeHistoryNav = undefined
       void context.renderer.idle().then(() => style?.destroy())
     })
 
@@ -290,12 +318,23 @@ function Viewer(props: { panel: PanelInput }) {
           bind: "p",
           run: () => setPage((p) => Math.max(0, p - 1)),
         },
-        { id: `${COMMAND_PREFIX}page.next.arrow`, title: "Next page", bind: "right", run: () => setPage((p) => p + 1) },
+        {
+          id: `${COMMAND_PREFIX}page.next.arrow`,
+          title: "Next page / Forward",
+          bind: "right",
+          run: () => {
+            if (isPaged()) setPage((p) => p + 1)
+            else goForward()
+          },
+        },
         {
           id: `${COMMAND_PREFIX}page.prev.arrow`,
-          title: "Previous page",
+          title: "Previous page / Back",
           bind: "left",
-          run: () => setPage((p) => Math.max(0, p - 1)),
+          run: () => {
+            if (isPaged()) setPage((p) => Math.max(0, p - 1))
+            else goBack()
+          },
         },
         {
           id: `${COMMAND_PREFIX}page.pgdn`,
@@ -310,6 +349,24 @@ function Viewer(props: { panel: PanelInput }) {
           id: `${COMMAND_PREFIX}page.pgup`,
           title: "Page up",
           bind: "pageup",
+          run: () => {
+            if (isPaged()) setPage((p) => Math.max(0, p - 1))
+            else scrollbox?.scrollBy(-1, "viewport")
+          },
+        },
+        {
+          id: `${COMMAND_PREFIX}page.space`,
+          title: "Page down",
+          bind: "space",
+          run: () => {
+            if (isPaged()) setPage((p) => p + 1)
+            else scrollbox?.scrollBy(1, "viewport")
+          },
+        },
+        {
+          id: `${COMMAND_PREFIX}page.shift.space`,
+          title: "Page up",
+          bind: "shift+space",
           run: () => {
             if (isPaged()) setPage((p) => Math.max(0, p - 1))
             else scrollbox?.scrollBy(-1, "viewport")
@@ -341,13 +398,28 @@ function Viewer(props: { panel: PanelInput }) {
           bind: "shift+g",
           run: () => scrollbox?.scrollBy(Number.MAX_SAFE_INTEGER),
         },
-        { id: `${COMMAND_PREFIX}history.back`, title: "Back", bind: "b", run: goBack },
-        { id: `${COMMAND_PREFIX}history.back.bs`, title: "Back", bind: "backspace", run: goBack },
-        { id: `${COMMAND_PREFIX}history.back.bracket`, title: "Back", bind: "[", run: goBack },
-        { id: `${COMMAND_PREFIX}history.back.alt`, title: "Back", bind: "alt+left", run: goBack },
-        { id: `${COMMAND_PREFIX}history.forward`, title: "Forward", bind: "shift+b", run: goForward },
-        { id: `${COMMAND_PREFIX}history.forward.bracket`, title: "Forward", bind: "]", run: goForward },
-        { id: `${COMMAND_PREFIX}history.forward.alt`, title: "Forward", bind: "alt+right", run: goForward },
+        { id: `${COMMAND_PREFIX}history.back`, title: "Back", bind: "b", run: () => void goBack() },
+        { id: `${COMMAND_PREFIX}history.back.bs`, title: "Back", bind: "backspace", run: () => void goBack() },
+        { id: `${COMMAND_PREFIX}history.back.bracket`, title: "Back", bind: "[", run: () => void goBack() },
+        { id: `${COMMAND_PREFIX}history.back.alt`, title: "Back", bind: "alt+left", run: () => void goBack() },
+        { id: `${COMMAND_PREFIX}history.back.super.bracket`, title: "Back", bind: "super+[", run: () => void goBack() },
+        { id: `${COMMAND_PREFIX}history.back.super.arrow`, title: "Back", bind: "super+left", run: () => void goBack() },
+        { id: `${COMMAND_PREFIX}history.back.vim`, title: "Back", bind: "ctrl+o", run: () => void goBack() },
+        { id: `${COMMAND_PREFIX}history.forward`, title: "Forward", bind: "shift+b", run: () => void goForward() },
+        { id: `${COMMAND_PREFIX}history.forward.bracket`, title: "Forward", bind: "]", run: () => void goForward() },
+        { id: `${COMMAND_PREFIX}history.forward.alt`, title: "Forward", bind: "alt+right", run: () => void goForward() },
+        {
+          id: `${COMMAND_PREFIX}history.forward.super.bracket`,
+          title: "Forward",
+          bind: "super+]",
+          run: () => void goForward(),
+        },
+        {
+          id: `${COMMAND_PREFIX}history.forward.super.arrow`,
+          title: "Forward",
+          bind: "super+right",
+          run: () => void goForward(),
+        },
         { id: `${COMMAND_PREFIX}fullscreen`, title: "Toggle fullscreen", bind: "f", run: () => props.panel.toggleFullscreen() },
         {
           id: `${COMMAND_PREFIX}diagrams.raw`,
@@ -357,30 +429,9 @@ function Viewer(props: { panel: PanelInput }) {
             if (content()?.kind === "markdown") setRawDiagrams((value) => !value)
           },
         },
-        {
-          id: `${COMMAND_PREFIX}diagrams.zoom.in`,
-          title: "Zoom diagrams in",
-          bind: "+",
-          run: () => {
-            if (content()?.kind === "markdown") setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100))
-          },
-        },
-        {
-          id: `${COMMAND_PREFIX}diagrams.zoom.in.eq`,
-          title: "Zoom diagrams in",
-          bind: "=",
-          run: () => {
-            if (content()?.kind === "markdown") setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100))
-          },
-        },
-        {
-          id: `${COMMAND_PREFIX}diagrams.zoom.out`,
-          title: "Zoom diagrams out",
-          bind: "-",
-          run: () => {
-            if (content()?.kind === "markdown") setDiagramZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))
-          },
-        },
+        { id: `${COMMAND_PREFIX}diagrams.zoom.in`, title: "Zoom diagrams in", bind: "+", run: zoomIn },
+        { id: `${COMMAND_PREFIX}diagrams.zoom.in.eq`, title: "Zoom diagrams in", bind: "=", run: zoomIn },
+        { id: `${COMMAND_PREFIX}diagrams.zoom.out`, title: "Zoom diagrams out", bind: "-", run: zoomOut },
         {
           id: `${COMMAND_PREFIX}diagrams.zoom.reset`,
           title: "Reset diagram zoom",
@@ -732,7 +783,23 @@ function Viewer(props: { panel: PanelInput }) {
   }
 
   return (
-    <box flexDirection="column" width="100%" height="100%">
+    <box
+      flexDirection="column"
+      width="100%"
+      height="100%"
+      onMouseDown={(event) => {
+        if (mouseNav.handleMouseDown(event)) {
+          event.stopPropagation()
+          event.preventDefault()
+        }
+      }}
+      onMouseScroll={(event) => {
+        if (mouseNav.handleScroll(event)) {
+          event.stopPropagation()
+          event.preventDefault()
+        }
+      }}
+    >
       <box flexGrow={1} flexDirection="column">
         <Switch>
           <Match when={status() === "loading"}>
@@ -801,7 +868,10 @@ function Viewer(props: { panel: PanelInput }) {
               fg={canGoBack() ? "#58a6ff" : "#484f58"}
               selectable={false}
               onMouseUp={(event) => {
-                if (event.button === 0 && canGoBack()) goBack()
+                if (event.button === 0 && canGoBack()) {
+                  event.stopPropagation()
+                  goBack()
+                }
               }}
             >
               {"[←]"}
@@ -810,7 +880,10 @@ function Viewer(props: { panel: PanelInput }) {
               fg={canGoForward() ? "#58a6ff" : "#484f58"}
               selectable={false}
               onMouseUp={(event) => {
-                if (event.button === 0 && canGoForward()) goForward()
+                if (event.button === 0 && canGoForward()) {
+                  event.stopPropagation()
+                  goForward()
+                }
               }}
             >
               {"[→]"}

@@ -950,6 +950,96 @@ import { statSync as statSync2 } from "fs";
 import os3 from "os";
 import path3 from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
+
+// src/lib/mouse-nav.ts
+function isMouseBackButton(button) {
+  return button === 8 || button === 128;
+}
+function isMouseForwardButton(button) {
+  return button === 9 || button === 129;
+}
+function createMouseNavigator(callbacks, options = {}) {
+  const now = options.now ?? Date.now;
+  const swipeThreshold = options.swipeThreshold ?? 2;
+  const swipeWindowMs = options.swipeWindowMs ?? 300;
+  const swipeCooldownMs = options.swipeCooldownMs ?? 450;
+  const pageCooldownMs = options.pageCooldownMs ?? 160;
+  const altScrollCooldownMs = options.altScrollCooldownMs ?? 280;
+  const zoomCooldownMs = options.zoomCooldownMs ?? 120;
+  let swipeDir = null;
+  let swipeCount = 0;
+  let lastSwipeTickAt = 0;
+  let lastSwipeTriggeredAt = -Infinity;
+  let lastPageAt = -Infinity;
+  let lastAltScrollAt = -Infinity;
+  let lastZoomAt = -Infinity;
+  function handleMouseDown(event) {
+    if (isMouseBackButton(event.button))
+      return callbacks.onBack();
+    if (isMouseForwardButton(event.button))
+      return callbacks.onForward();
+    return false;
+  }
+  function handleScroll(event) {
+    const dir = event.scroll?.direction;
+    if (!dir)
+      return false;
+    const t = now();
+    const mods = event.modifiers;
+    if (mods?.ctrl && (dir === "up" || dir === "down") && callbacks.canZoom()) {
+      if (t - lastZoomAt < zoomCooldownMs)
+        return true;
+      lastZoomAt = t;
+      if (dir === "up")
+        callbacks.onZoomIn();
+      else
+        callbacks.onZoomOut();
+      return true;
+    }
+    if (mods?.alt && (dir === "up" || dir === "down")) {
+      if (t - lastAltScrollAt < altScrollCooldownMs)
+        return true;
+      const navigated = dir === "up" ? callbacks.onBack() : callbacks.onForward();
+      if (navigated)
+        lastAltScrollAt = t;
+      return navigated;
+    }
+    if (dir === "left" || dir === "right") {
+      if (t - lastSwipeTriggeredAt < swipeCooldownMs)
+        return true;
+      if (swipeDir !== dir || t - lastSwipeTickAt > swipeWindowMs) {
+        swipeDir = dir;
+        swipeCount = 1;
+      } else {
+        swipeCount += 1;
+      }
+      lastSwipeTickAt = t;
+      if (swipeCount >= swipeThreshold) {
+        swipeDir = null;
+        swipeCount = 0;
+        const navigated = dir === "left" ? callbacks.onBack() : callbacks.onForward();
+        if (navigated)
+          lastSwipeTriggeredAt = t;
+        return navigated;
+      }
+      return false;
+    }
+    if ((dir === "up" || dir === "down") && callbacks.isPaged()) {
+      if (t - lastPageAt < pageCooldownMs)
+        return true;
+      lastPageAt = t;
+      if (dir === "down")
+        callbacks.onNextPage();
+      else
+        callbacks.onPrevPage();
+      return true;
+    }
+    return false;
+  }
+  return { handleMouseDown, handleScroll };
+}
+
+// src/lib/local-link.ts
 var KNOWN_NON_FILE_SCHEMES = /^(?:https?|mailto|tel|sms|data|javascript|vbscript|blob|about|ftp|ftps|ssh|git|ws|wss|urn|geo|magnet|chrome|edge|vscode|cursor|obsidian|slack|discord|zoommtg|itms-apps|opencode|conversation|sidecar):/i;
 var GENERIC_AUTHORITY_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 var GENERIC_OPAQUE_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]+):(.*)$/;
@@ -1113,9 +1203,30 @@ function installLocalLinkClickInterceptor(rawRenderer, options) {
   const getLinkAt = renderer.getLinkAt;
   let leftDown = null;
   let dragged = false;
+  let consumedSideButton = null;
   function wrappedSendMouseEvent(target, event) {
     if (!event || typeof event.x !== "number" || typeof event.y !== "number") {
       return originalSendMouseEvent.call(this, target, event);
+    }
+    if (isMouseBackButton(event.button)) {
+      if (event.type === "down" && options.onBack?.()) {
+        consumedSideButton = event.button;
+        return;
+      }
+      if (event.type === "up" && consumedSideButton === event.button) {
+        consumedSideButton = null;
+        return;
+      }
+    }
+    if (isMouseForwardButton(event.button)) {
+      if (event.type === "down" && options.onForward?.()) {
+        consumedSideButton = event.button;
+        return;
+      }
+      if (event.type === "up" && consumedSideButton === event.button) {
+        consumedSideButton = null;
+        return;
+      }
     }
     if (event.type === "down" && event.button === 0) {
       leftDown = { x: event.x, y: event.y };
@@ -1713,7 +1824,9 @@ var tui_default = Plugin.define({
       },
       onOpen: (resolved) => {
         requestOpen(context, resolved.path);
-      }
+      },
+      onBack: () => context.ui.panel.current()?.name === PANEL_NAME ? activeHistoryNav?.back() ?? false : false,
+      onForward: () => context.ui.panel.current()?.name === PANEL_NAME ? activeHistoryNav?.forward() ?? false : false
     });
     const fileViewer = context.client.rpc(FileViewerRpc);
     const unsubscribeRpc = fileViewer.events.on("requested", async (event) => {
@@ -1735,6 +1848,7 @@ var [currentFile, setCurrentFile] = createSignal();
 var [historyTick, setHistoryTick] = createSignal(0);
 var pendingRestore;
 var saveActiveViewport;
+var activeHistoryNav;
 function Viewer(props) {
   const context = usePlugin();
   const [status, setStatus] = createSignal("loading");
@@ -1770,20 +1884,39 @@ function Viewer(props) {
     snapshotViewport();
     const entry = direction === "back" ? history.back() : history.forward();
     if (!entry)
-      return;
+      return false;
     pendingRestore = {
       scrollTop: entry.scrollTop,
       page: entry.page
     };
     setHistoryTick((n) => n + 1);
     setCurrentFile(entry.path);
+    return true;
   }
   function goBack() {
-    navigateHistory("back");
+    return navigateHistory("back");
   }
   function goForward() {
-    navigateHistory("forward");
+    return navigateHistory("forward");
   }
+  function zoomIn() {
+    if (content()?.kind === "markdown")
+      setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100));
+  }
+  function zoomOut() {
+    if (content()?.kind === "markdown")
+      setDiagramZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100));
+  }
+  const mouseNav = createMouseNavigator({
+    isPaged: () => isPaged(),
+    canZoom: () => content()?.kind === "markdown",
+    onBack: goBack,
+    onForward: goForward,
+    onPrevPage: () => setPage((p) => Math.max(0, p - 1)),
+    onNextPage: () => setPage((p) => p + 1),
+    onZoomIn: zoomIn,
+    onZoomOut: zoomOut
+  });
   onMount(() => {
     style = SyntaxStyle.fromStyles({
       default: {
@@ -1897,10 +2030,17 @@ function Viewer(props) {
         underline: true
       }
     }, context.renderer.nativeScene);
+    const historyNav = {
+      back: goBack,
+      forward: goForward
+    };
     saveActiveViewport = snapshotViewport;
+    activeHistoryNav = historyNav;
     onCleanup(() => {
       if (saveActiveViewport === snapshotViewport)
         saveActiveViewport = undefined;
+      if (activeHistoryNav === historyNav)
+        activeHistoryNav = undefined;
       context.renderer.idle().then(() => style?.destroy());
     });
     context.keymap.layer(() => ({
@@ -1928,14 +2068,24 @@ function Viewer(props) {
         run: () => setPage((p) => Math.max(0, p - 1))
       }, {
         id: `${COMMAND_PREFIX}page.next.arrow`,
-        title: "Next page",
+        title: "Next page / Forward",
         bind: "right",
-        run: () => setPage((p) => p + 1)
+        run: () => {
+          if (isPaged())
+            setPage((p) => p + 1);
+          else
+            goForward();
+        }
       }, {
         id: `${COMMAND_PREFIX}page.prev.arrow`,
-        title: "Previous page",
+        title: "Previous page / Back",
         bind: "left",
-        run: () => setPage((p) => Math.max(0, p - 1))
+        run: () => {
+          if (isPaged())
+            setPage((p) => Math.max(0, p - 1));
+          else
+            goBack();
+        }
       }, {
         id: `${COMMAND_PREFIX}page.pgdn`,
         title: "Page down",
@@ -1950,6 +2100,26 @@ function Viewer(props) {
         id: `${COMMAND_PREFIX}page.pgup`,
         title: "Page up",
         bind: "pageup",
+        run: () => {
+          if (isPaged())
+            setPage((p) => Math.max(0, p - 1));
+          else
+            scrollbox?.scrollBy(-1, "viewport");
+        }
+      }, {
+        id: `${COMMAND_PREFIX}page.space`,
+        title: "Page down",
+        bind: "space",
+        run: () => {
+          if (isPaged())
+            setPage((p) => p + 1);
+          else
+            scrollbox?.scrollBy(1, "viewport");
+        }
+      }, {
+        id: `${COMMAND_PREFIX}page.shift.space`,
+        title: "Page up",
+        bind: "shift+space",
         run: () => {
           if (isPaged())
             setPage((p) => Math.max(0, p - 1));
@@ -1996,37 +2166,62 @@ function Viewer(props) {
         id: `${COMMAND_PREFIX}history.back`,
         title: "Back",
         bind: "b",
-        run: goBack
+        run: () => void goBack()
       }, {
         id: `${COMMAND_PREFIX}history.back.bs`,
         title: "Back",
         bind: "backspace",
-        run: goBack
+        run: () => void goBack()
       }, {
         id: `${COMMAND_PREFIX}history.back.bracket`,
         title: "Back",
         bind: "[",
-        run: goBack
+        run: () => void goBack()
       }, {
         id: `${COMMAND_PREFIX}history.back.alt`,
         title: "Back",
         bind: "alt+left",
-        run: goBack
+        run: () => void goBack()
+      }, {
+        id: `${COMMAND_PREFIX}history.back.super.bracket`,
+        title: "Back",
+        bind: "super+[",
+        run: () => void goBack()
+      }, {
+        id: `${COMMAND_PREFIX}history.back.super.arrow`,
+        title: "Back",
+        bind: "super+left",
+        run: () => void goBack()
+      }, {
+        id: `${COMMAND_PREFIX}history.back.vim`,
+        title: "Back",
+        bind: "ctrl+o",
+        run: () => void goBack()
       }, {
         id: `${COMMAND_PREFIX}history.forward`,
         title: "Forward",
         bind: "shift+b",
-        run: goForward
+        run: () => void goForward()
       }, {
         id: `${COMMAND_PREFIX}history.forward.bracket`,
         title: "Forward",
         bind: "]",
-        run: goForward
+        run: () => void goForward()
       }, {
         id: `${COMMAND_PREFIX}history.forward.alt`,
         title: "Forward",
         bind: "alt+right",
-        run: goForward
+        run: () => void goForward()
+      }, {
+        id: `${COMMAND_PREFIX}history.forward.super.bracket`,
+        title: "Forward",
+        bind: "super+]",
+        run: () => void goForward()
+      }, {
+        id: `${COMMAND_PREFIX}history.forward.super.arrow`,
+        title: "Forward",
+        bind: "super+right",
+        run: () => void goForward()
       }, {
         id: `${COMMAND_PREFIX}fullscreen`,
         title: "Toggle fullscreen",
@@ -2044,26 +2239,17 @@ function Viewer(props) {
         id: `${COMMAND_PREFIX}diagrams.zoom.in`,
         title: "Zoom diagrams in",
         bind: "+",
-        run: () => {
-          if (content()?.kind === "markdown")
-            setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100));
-        }
+        run: zoomIn
       }, {
         id: `${COMMAND_PREFIX}diagrams.zoom.in.eq`,
         title: "Zoom diagrams in",
         bind: "=",
-        run: () => {
-          if (content()?.kind === "markdown")
-            setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100));
-        }
+        run: zoomIn
       }, {
         id: `${COMMAND_PREFIX}diagrams.zoom.out`,
         title: "Zoom diagrams out",
         bind: "-",
-        run: () => {
-          if (content()?.kind === "markdown")
-            setDiagramZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100));
-        }
+        run: zoomOut
       }, {
         id: `${COMMAND_PREFIX}diagrams.zoom.reset`,
         title: "Reset diagram zoom",
@@ -2405,6 +2591,18 @@ function Viewer(props) {
     _$setProp(_el$, "flexDirection", "column");
     _$setProp(_el$, "width", "100%");
     _$setProp(_el$, "height", "100%");
+    _$setProp(_el$, "onMouseDown", (event) => {
+      if (mouseNav.handleMouseDown(event)) {
+        event.stopPropagation();
+        event.preventDefault();
+      }
+    });
+    _$setProp(_el$, "onMouseScroll", (event) => {
+      if (mouseNav.handleScroll(event)) {
+        event.stopPropagation();
+        event.preventDefault();
+      }
+    });
     _$setProp(_el$2, "flexGrow", 1);
     _$setProp(_el$2, "flexDirection", "column");
     _$insert(_el$2, _$createComponent(Switch, {
@@ -2554,14 +2752,18 @@ function Viewer(props) {
         _$insertNode(_el$14, _$createTextNode(`[\u2190]`));
         _$setProp(_el$14, "selectable", false);
         _$setProp(_el$14, "onMouseUp", (event) => {
-          if (event.button === 0 && canGoBack())
+          if (event.button === 0 && canGoBack()) {
+            event.stopPropagation();
             goBack();
+          }
         });
         _$insertNode(_el$16, _$createTextNode(`[\u2192]`));
         _$setProp(_el$16, "selectable", false);
         _$setProp(_el$16, "onMouseUp", (event) => {
-          if (event.button === 0 && canGoForward())
+          if (event.button === 0 && canGoForward()) {
+            event.stopPropagation();
             goForward();
+          }
         });
         _$effect((_p$) => {
           var _v$3 = canGoBack() ? "#58a6ff" : "#484f58", _v$4 = canGoForward() ? "#58a6ff" : "#484f58";

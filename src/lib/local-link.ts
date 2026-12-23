@@ -2,6 +2,7 @@ import { statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { isMouseBackButton, isMouseForwardButton } from "./mouse-nav"
 
 export type ResolvedLocalLink = {
   path: string
@@ -216,6 +217,9 @@ export function installLocalLinkClickInterceptor(
     /** Optional ordered list of fallback base directories (e.g. active viewed file's dir). */
     getFallbackBaseDirs?: () => readonly (string | undefined)[]
     onOpen: (resolved: ResolvedLocalLink) => void
+    /** Optional hardware mouse Back/Forward button handlers (buttons 8/128 and 9/129). */
+    onBack?: () => boolean
+    onForward?: () => boolean
   },
 ): () => void {
   const renderer = rawRenderer as LinkCapableRenderer | null | undefined
@@ -233,10 +237,33 @@ export function installLocalLinkClickInterceptor(
 
   let leftDown: { x: number; y: number } | null = null
   let dragged = false
+  let consumedSideButton: number | null = null
 
   function wrappedSendMouseEvent(this: unknown, target: unknown, event: MouseEventLike): void {
     if (!event || typeof event.x !== "number" || typeof event.y !== "number") {
       return originalSendMouseEvent.call(this, target, event)
+    }
+
+    // Hardware mouse side buttons (X1 Back: 8/128, X2 Forward: 9/129).
+    if (isMouseBackButton(event.button)) {
+      if (event.type === "down" && options.onBack?.()) {
+        consumedSideButton = event.button!
+        return
+      }
+      if (event.type === "up" && consumedSideButton === event.button) {
+        consumedSideButton = null
+        return
+      }
+    }
+    if (isMouseForwardButton(event.button)) {
+      if (event.type === "down" && options.onForward?.()) {
+        consumedSideButton = event.button!
+        return
+      }
+      if (event.type === "up" && consumedSideButton === event.button) {
+        consumedSideButton = null
+        return
+      }
     }
 
     if (event.type === "down" && event.button === 0) {

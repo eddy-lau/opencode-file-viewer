@@ -324,6 +324,41 @@ describe("installLocalLinkClickInterceptor", () => {
     uninstall()
   })
 
+  test("intercepts hardware mouse Back/Forward side buttons when handler returns true", () => {
+    const navEvents: string[] = []
+    const { renderer, forwarded } = createMockRenderer({ linkUrl: null })
+    let panelOpen = true
+    const uninstall = installLocalLinkClickInterceptor(renderer, {
+      getBaseDir: () => tmpRoot,
+      onOpen: () => {},
+      onBack: () => {
+        if (!panelOpen) return false
+        navEvents.push("back")
+        return true
+      },
+      onForward: () => {
+        if (!panelOpen) return false
+        navEvents.push("forward")
+        return true
+      },
+    })
+
+    renderer.sendMouseEvent({}, { type: "down", button: 128, x: 5, y: 5 })
+    renderer.sendMouseEvent({}, { type: "up", button: 128, x: 5, y: 5 })
+    renderer.sendMouseEvent({}, { type: "down", button: 9, x: 5, y: 5 })
+    renderer.sendMouseEvent({}, { type: "up", button: 9, x: 5, y: 5 })
+    expect(navEvents).toEqual(["back", "forward"])
+    expect(forwarded).toEqual([])
+
+    // When viewer panel is closed, side buttons pass through untouched
+    panelOpen = false
+    renderer.sendMouseEvent({}, { type: "down", button: 128, x: 5, y: 5 })
+    renderer.sendMouseEvent({}, { type: "up", button: 128, x: 5, y: 5 })
+    expect(forwarded.map((e) => e.type)).toEqual(["down", "up"])
+
+    uninstall()
+  })
+
   test("handles missing renderer methods gracefully", () => {
     const cleanupNull = installLocalLinkClickInterceptor(null, {
       getBaseDir: () => tmpRoot,
