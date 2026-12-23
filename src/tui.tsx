@@ -572,6 +572,8 @@ function Viewer(props: { panel: PanelInput }) {
                 content={(content() as { kind: "markdown"; content: string }).content}
                 syntaxStyle={style!}
                 conceal
+                paddingLeft={2}
+                paddingRight={2}
               />
             </scrollbox>
           </Match>

@@ -1955,6 +1955,8 @@ function Viewer(props) {
             _$use(setMarkdownEl, _el$1);
             _$setProp(_el$1, "syntaxStyle", style);
             _$setProp(_el$1, "conceal", true);
+            _$setProp(_el$1, "paddingLeft", 2);
+            _$setProp(_el$1, "paddingRight", 2);
             _$effect((_$p) => _$setProp(_el$1, "content", content().content, _$p));
             return _el$0;
           }
