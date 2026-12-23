@@ -12,7 +12,7 @@ import { readdir as readdir2, stat as stat6 } from "fs/promises";
 import os4 from "os";
 import path6 from "path";
 import { Plugin, usePlugin } from "@opencode/plugin/tui";
-import { ImageRenderable, SyntaxStyle, TextRenderable, createMarkdownCodeBlockRenderer, resolveImageRenderProtocol } from "@opentui/core";
+import { ImageRenderable, SyntaxStyle, TextRenderable, resolveImageRenderProtocol } from "@opentui/core";
 import { Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 
 // src/handlers/code.ts
@@ -449,6 +449,9 @@ var wasmInitPromise = null;
 var wasmReady = false;
 var cachedFontBuffers = null;
 var pngMemoryCache = new Map;
+function isDiagramLanguage(lang) {
+  return DIAGRAM_LANGUAGES.includes(lang.toLowerCase());
+}
 function markdownHasDiagrams(markdown) {
   return FENCE_DIAGRAM_RE.test(markdown);
 }
@@ -1397,6 +1400,7 @@ function Viewer(props) {
   const [pageBusy, setPageBusy] = createSignal(false);
   const [fileLabel, setFileLabel] = createSignal("");
   const [rawDiagrams, setRawDiagrams] = createSignal(false);
+  const [markdownEl, setMarkdownEl] = createSignal();
   let scrollbox;
   let style;
   let loadSeq = 0;
@@ -1662,6 +1666,7 @@ function Viewer(props) {
     setPageImage(undefined);
     setPageBusy(false);
     setRawDiagrams(false);
+    setMarkdownEl(undefined);
     scrollbox?.scrollTo(0);
     try {
       const handler = pickHandler(file);
@@ -1723,7 +1728,7 @@ function Viewer(props) {
     const kind = content()?.kind;
     return kind === "pages" || kind === "animation";
   };
-  const markdownRenderNode = createMemo(() => {
+  const markdownRenderBlock = createMemo(() => {
     if (rawDiagrams())
       return;
     const panelWidth = props.panel.width;
@@ -1733,51 +1738,69 @@ function Viewer(props) {
     const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasResolution);
     const supportsPixelImages = protocol !== "blocks";
     const background = themeMode === "light" ? "#ffffff" : "#0d1117";
-    const renderers = {};
-    for (const lang of DIAGRAM_LANGUAGES) {
-      renderers[lang] = (token) => {
-        if (supportsPixelImages) {
-          const rendered = renderDiagramToSvg(lang, token.text, themeMode);
-          if (rendered) {
-            const png = renderSvgToPngSync(rendered.svg, {
-              maxWidth: 1600,
-              background
+    const renderCodeBlock = (block) => {
+      if (block.kind !== "code" && block.type !== "code")
+        return;
+      const lang = (block.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase();
+      if (!lang || !isDiagramLanguage(lang))
+        return;
+      const source = block.text ?? "";
+      if (!source.trim())
+        return;
+      if (supportsPixelImages) {
+        const rendered = renderDiagramToSvg(lang, source, themeMode);
+        if (rendered) {
+          const png = renderSvgToPngSync(rendered.svg, {
+            maxWidth: 1600,
+            background
+          });
+          if (png) {
+            const size = computeDiagramCellSize({
+              svgWidth: rendered.width,
+              svgHeight: rendered.height,
+              panelWidth,
+              terminalWidth: renderer.terminalWidth,
+              terminalHeight: renderer.terminalHeight,
+              resolution: renderer.resolution
             });
-            if (png) {
-              const size = computeDiagramCellSize({
-                svgWidth: rendered.width,
-                svgHeight: rendered.height,
-                panelWidth,
-                terminalWidth: renderer.terminalWidth,
-                terminalHeight: renderer.terminalHeight,
-                resolution: renderer.resolution
-              });
-              return new ImageRenderable(renderer, {
-                source: png.path,
-                fit: "fit",
-                protocol: "auto",
-                width: size.width,
-                height: size.height,
-                marginTop: 1,
-                marginBottom: 1
-              });
-            }
+            return new ImageRenderable(renderer, {
+              source: png.path,
+              fit: "fit",
+              protocol: "auto",
+              flexShrink: 0,
+              width: size.width,
+              height: size.height,
+              marginTop: 1,
+              marginBottom: 1
+            });
           }
         }
-        const ascii = renderDiagramAscii(lang, token.text);
-        if (ascii) {
-          return new TextRenderable(renderer, {
-            content: ascii,
-            fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
-            wrapMode: "none",
-            marginTop: 1,
-            marginBottom: 1
-          });
-        }
-        return;
-      };
-    }
-    return createMarkdownCodeBlockRenderer(renderers);
+      }
+      const ascii = renderDiagramAscii(lang, source);
+      if (ascii) {
+        return new TextRenderable(renderer, {
+          content: ascii,
+          fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
+          flexShrink: 0,
+          wrapMode: "none",
+          marginTop: 1,
+          marginBottom: 1
+        });
+      }
+      return;
+    };
+    renderCodeBlock.codeBlockOnly = true;
+    return renderCodeBlock;
+  });
+  createEffect(() => {
+    const target = markdownEl();
+    if (!target)
+      return;
+    const fn = markdownRenderBlock();
+    if ("renderBlock" in target)
+      target.renderBlock = fn;
+    if ("renderNode" in target)
+      target.renderNode = fn;
   });
   const pageInfo = () => {
     const loaded = content();
@@ -1891,17 +1914,10 @@ function Viewer(props) {
             typeof _ref$ === "function" ? _$use(_ref$, _el$0) : scrollbox = _el$0;
             _$setProp(_el$0, "width", "100%");
             _$setProp(_el$0, "height", "100%");
+            _$use(setMarkdownEl, _el$1);
             _$setProp(_el$1, "syntaxStyle", style);
             _$setProp(_el$1, "conceal", true);
-            _$effect((_p$) => {
-              var _v$ = content().content, _v$2 = markdownRenderNode();
-              _v$ !== _p$.e && (_p$.e = _$setProp(_el$1, "content", _v$, _p$.e));
-              _v$2 !== _p$.t && (_p$.t = _$setProp(_el$1, "renderNode", _v$2, _p$.t));
-              return _p$;
-            }, {
-              e: undefined,
-              t: undefined
-            });
+            _$effect((_$p) => _$setProp(_el$1, "content", content().content, _$p));
             return _el$0;
           }
         }), _$createComponent(Match, {
@@ -1917,9 +1933,9 @@ function Viewer(props) {
             _$setProp(_el$10, "height", "100%");
             _$setProp(_el$11, "syntaxStyle", style);
             _$effect((_p$) => {
-              var _v$3 = content().content, _v$4 = content().filetype;
-              _v$3 !== _p$.e && (_p$.e = _$setProp(_el$11, "content", _v$3, _p$.e));
-              _v$4 !== _p$.t && (_p$.t = _$setProp(_el$11, "filetype", _v$4, _p$.t));
+              var _v$ = content().content, _v$2 = content().filetype;
+              _v$ !== _p$.e && (_p$.e = _$setProp(_el$11, "content", _v$, _p$.e));
+              _v$2 !== _p$.t && (_p$.t = _$setProp(_el$11, "filetype", _v$2, _p$.t));
               return _p$;
             }, {
               e: undefined,

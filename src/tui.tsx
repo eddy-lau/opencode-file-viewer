@@ -7,18 +7,16 @@ import {
   ImageRenderable,
   SyntaxStyle,
   TextRenderable,
-  createMarkdownCodeBlockRenderer,
   resolveImageRenderProtocol,
-  type MarkdownCodeBlockRenderer,
   type ScrollBoxRenderable,
 } from "@opentui/core"
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
 import { knownExtensions, pickHandler } from "./handlers/registry"
 import { FileViewerRpc } from "./rpc"
 import {
-  DIAGRAM_LANGUAGES,
   computeDiagramCellSize,
   ensureDiagramRendererReady,
+  isDiagramLanguage,
   renderDiagramAscii,
   renderDiagramToSvg,
   renderSvgToPngSync,
@@ -166,6 +164,7 @@ function Viewer(props: { panel: PanelInput }) {
   const [pageBusy, setPageBusy] = createSignal(false)
   const [fileLabel, setFileLabel] = createSignal("")
   const [rawDiagrams, setRawDiagrams] = createSignal(false)
+  const [markdownEl, setMarkdownEl] = createSignal<unknown>()
   let scrollbox: ScrollBoxRenderable | undefined
   let style: SyntaxStyle | undefined
   let loadSeq = 0
@@ -336,6 +335,7 @@ function Viewer(props: { panel: PanelInput }) {
     setPageImage(undefined)
     setPageBusy(false)
     setRawDiagrams(false)
+    setMarkdownEl(undefined)
     scrollbox?.scrollTo(0)
     try {
       const handler = pickHandler(file)
@@ -408,7 +408,7 @@ function Viewer(props: { panel: PanelInput }) {
     return kind === "pages" || kind === "animation"
   }
 
-  const markdownRenderNode = createMemo(() => {
+  const markdownRenderBlock = createMemo(() => {
     if (rawDiagrams()) return undefined
     const panelWidth = props.panel.width
     const themeMode = context.themeMode === "light" ? "light" : "dark"
@@ -420,48 +420,66 @@ function Viewer(props: { panel: PanelInput }) {
     const supportsPixelImages = protocol !== "blocks"
     const background = themeMode === "light" ? "#ffffff" : "#0d1117"
 
-    const renderers: Record<string, MarkdownCodeBlockRenderer> = {}
-    for (const lang of DIAGRAM_LANGUAGES) {
-      renderers[lang] = (token) => {
-        if (supportsPixelImages) {
-          const rendered = renderDiagramToSvg(lang, token.text, themeMode)
-          if (rendered) {
-            const png = renderSvgToPngSync(rendered.svg, { maxWidth: 1600, background })
-            if (png) {
-              const size = computeDiagramCellSize({
-                svgWidth: rendered.width,
-                svgHeight: rendered.height,
-                panelWidth,
-                terminalWidth: renderer.terminalWidth,
-                terminalHeight: renderer.terminalHeight,
-                resolution: renderer.resolution,
-              })
-              return new ImageRenderable(renderer, {
-                source: png.path,
-                fit: "fit",
-                protocol: "auto",
-                width: size.width,
-                height: size.height,
-                marginTop: 1,
-                marginBottom: 1,
-              })
-            }
+    // Works across both @opentui/core 0.9+ (renderBlock: block.kind === "code")
+    // and 0.6.x (renderNode: token.type === "code").
+    const renderCodeBlock = (block: { kind?: string; type?: string; lang?: string; text?: string }) => {
+      if (block.kind !== "code" && block.type !== "code") return undefined
+      const lang = (block.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase()
+      if (!lang || !isDiagramLanguage(lang)) return undefined
+      const source = block.text ?? ""
+      if (!source.trim()) return undefined
+
+      if (supportsPixelImages) {
+        const rendered = renderDiagramToSvg(lang, source, themeMode)
+        if (rendered) {
+          const png = renderSvgToPngSync(rendered.svg, { maxWidth: 1600, background })
+          if (png) {
+            const size = computeDiagramCellSize({
+              svgWidth: rendered.width,
+              svgHeight: rendered.height,
+              panelWidth,
+              terminalWidth: renderer.terminalWidth,
+              terminalHeight: renderer.terminalHeight,
+              resolution: renderer.resolution,
+            })
+            return new ImageRenderable(renderer, {
+              source: png.path,
+              fit: "fit",
+              protocol: "auto",
+              flexShrink: 0,
+              width: size.width,
+              height: size.height,
+              marginTop: 1,
+              marginBottom: 1,
+            })
           }
         }
-        const ascii = renderDiagramAscii(lang, token.text)
-        if (ascii) {
-          return new TextRenderable(renderer, {
-            content: ascii,
-            fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
-            wrapMode: "none",
-            marginTop: 1,
-            marginBottom: 1,
-          })
-        }
-        return undefined
       }
+
+      const ascii = renderDiagramAscii(lang, source)
+      if (ascii) {
+        return new TextRenderable(renderer, {
+          content: ascii,
+          fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
+          flexShrink: 0,
+          wrapMode: "none",
+          marginTop: 1,
+          marginBottom: 1,
+        })
+      }
+      return undefined
     }
-    return createMarkdownCodeBlockRenderer(renderers)
+    ;(renderCodeBlock as { codeBlockOnly?: boolean }).codeBlockOnly = true
+    return renderCodeBlock
+  })
+
+  // Attach renderBlock (@opentui/core 0.9+) / renderNode (0.6.x) reactively.
+  createEffect(() => {
+    const target = markdownEl() as { renderBlock?: unknown; renderNode?: unknown } | undefined
+    if (!target) return
+    const fn = markdownRenderBlock()
+    if ("renderBlock" in target) target.renderBlock = fn
+    if ("renderNode" in target) target.renderNode = fn
   })
 
   const pageInfo = () => {
@@ -514,10 +532,10 @@ function Viewer(props: { panel: PanelInput }) {
           <Match when={content()?.kind === "markdown"}>
             <scrollbox ref={scrollbox} width="100%" height="100%">
               <markdown
+                ref={setMarkdownEl}
                 content={(content() as { kind: "markdown"; content: string }).content}
                 syntaxStyle={style!}
                 conceal
-                renderNode={markdownRenderNode()}
               />
             </scrollbox>
           </Match>
