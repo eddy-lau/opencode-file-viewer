@@ -4,6 +4,7 @@ import { dataHandler } from "./data"
 import { documentHandler } from "./document"
 import { imageHandler } from "./image"
 import { markdownHandler } from "./markdown"
+import { mermaidHandler } from "./mermaid"
 import { officeHandler } from "./office"
 import type { ViewerHandler } from "./types"
 
@@ -11,6 +12,7 @@ export const handlers: readonly ViewerHandler[] = [
   imageHandler,
   documentHandler,
   officeHandler,
+  mermaidHandler,
   markdownHandler,
   dataHandler,
   codeHandler, // fallback last: claims everything

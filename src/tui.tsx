@@ -3,10 +3,26 @@ import os from "node:os"
 import path from "node:path"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
-import { SyntaxStyle, type ScrollBoxRenderable } from "@opentui/core"
-import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, onMount } from "solid-js"
+import {
+  ImageRenderable,
+  SyntaxStyle,
+  TextRenderable,
+  createMarkdownCodeBlockRenderer,
+  resolveImageRenderProtocol,
+  type MarkdownCodeBlockRenderer,
+  type ScrollBoxRenderable,
+} from "@opentui/core"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
 import { knownExtensions, pickHandler } from "./handlers/registry"
 import { FileViewerRpc } from "./rpc"
+import {
+  DIAGRAM_LANGUAGES,
+  computeDiagramCellSize,
+  ensureDiagramRendererReady,
+  renderDiagramAscii,
+  renderDiagramToSvg,
+  renderSvgToPngSync,
+} from "./lib/diagram"
 import { registerGrammars } from "./lib/grammars"
 import { installLocalLinkClickInterceptor } from "./lib/local-link"
 import type { ViewContent } from "./handlers/types"
@@ -17,6 +33,9 @@ const COMMAND_PREFIX = "fileviewer."
 // Runtime tree-sitter grammars (python/rust/c/cpp/go/java/kotlin/swift/objc/json/yaml/toml).
 // Top level: the worker snapshots default parsers at first client init, before any panel.
 registerGrammars(import.meta.dir)
+
+// Warm up @resvg/resvg-wasm in the background so inline Mermaid/SVG diagrams render synchronously.
+void ensureDiagramRendererReady()
 
 function expandPath(raw: string, base: string | undefined): string {
   const expanded = raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw
@@ -146,6 +165,7 @@ function Viewer(props: { panel: PanelInput }) {
   const [pageImage, setPageImage] = createSignal<string>()
   const [pageBusy, setPageBusy] = createSignal(false)
   const [fileLabel, setFileLabel] = createSignal("")
+  const [rawDiagrams, setRawDiagrams] = createSignal(false)
   let scrollbox: ScrollBoxRenderable | undefined
   let style: SyntaxStyle | undefined
   let loadSeq = 0
@@ -266,6 +286,14 @@ function Viewer(props: { panel: PanelInput }) {
         },
         { id: `${COMMAND_PREFIX}fullscreen`, title: "Toggle fullscreen", bind: "f", run: () => props.panel.toggleFullscreen() },
         {
+          id: `${COMMAND_PREFIX}diagrams.raw`,
+          title: "Toggle raw diagram source",
+          bind: "r",
+          run: () => {
+            if (content()?.kind === "markdown") setRawDiagrams((value) => !value)
+          },
+        },
+        {
           id: `${COMMAND_PREFIX}open`,
           title: "Open externally",
           bind: "o",
@@ -307,6 +335,7 @@ function Viewer(props: { panel: PanelInput }) {
     setPageCount(0)
     setPageImage(undefined)
     setPageBusy(false)
+    setRawDiagrams(false)
     scrollbox?.scrollTo(0)
     try {
       const handler = pickHandler(file)
@@ -379,6 +408,62 @@ function Viewer(props: { panel: PanelInput }) {
     return kind === "pages" || kind === "animation"
   }
 
+  const markdownRenderNode = createMemo(() => {
+    if (rawDiagrams()) return undefined
+    const panelWidth = props.panel.width
+    const themeMode = context.themeMode === "light" ? "light" : "dark"
+    const renderer = context.renderer
+    const hasResolution = Boolean(
+      renderer.resolution && renderer.resolution.width > 0 && renderer.resolution.height > 0,
+    )
+    const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasResolution)
+    const supportsPixelImages = protocol !== "blocks"
+    const background = themeMode === "light" ? "#ffffff" : "#0d1117"
+
+    const renderers: Record<string, MarkdownCodeBlockRenderer> = {}
+    for (const lang of DIAGRAM_LANGUAGES) {
+      renderers[lang] = (token) => {
+        if (supportsPixelImages) {
+          const rendered = renderDiagramToSvg(lang, token.text, themeMode)
+          if (rendered) {
+            const png = renderSvgToPngSync(rendered.svg, { maxWidth: 1600, background })
+            if (png) {
+              const size = computeDiagramCellSize({
+                svgWidth: rendered.width,
+                svgHeight: rendered.height,
+                panelWidth,
+                terminalWidth: renderer.terminalWidth,
+                terminalHeight: renderer.terminalHeight,
+                resolution: renderer.resolution,
+              })
+              return new ImageRenderable(renderer, {
+                source: png.path,
+                fit: "fit",
+                protocol: "auto",
+                width: size.width,
+                height: size.height,
+                marginTop: 1,
+                marginBottom: 1,
+              })
+            }
+          }
+        }
+        const ascii = renderDiagramAscii(lang, token.text)
+        if (ascii) {
+          return new TextRenderable(renderer, {
+            content: ascii,
+            fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
+            wrapMode: "none",
+            marginTop: 1,
+            marginBottom: 1,
+          })
+        }
+        return undefined
+      }
+    }
+    return createMarkdownCodeBlockRenderer(renderers)
+  })
+
   const pageInfo = () => {
     const loaded = content()
     if (loaded?.kind === "pages") return `${Math.min(page(), loaded.count - 1) + 1}/${loaded.count}`
@@ -432,6 +517,7 @@ function Viewer(props: { panel: PanelInput }) {
                 content={(content() as { kind: "markdown"; content: string }).content}
                 syntaxStyle={style!}
                 conceal
+                renderNode={markdownRenderNode()}
               />
             </scrollbox>
           </Match>
@@ -454,7 +540,11 @@ function Viewer(props: { panel: PanelInput }) {
         <Show when={pageInfo()}>
           <text fg="#f0f6fc">{pageInfo()}</text>
         </Show>
-        <text fg="#484f58">←→ page · ↑↓/j-k scroll · pgup/dn · f full · o open · esc close</text>
+        <text fg="#484f58">
+          {content()?.kind === "markdown"
+            ? `↑↓/j-k scroll · pgup/dn · r ${rawDiagrams() ? "diagrams" : "raw"} · f full · o open · esc close`
+            : "←→ page · ↑↓/j-k scroll · pgup/dn · f full · o open · esc close"}
+        </text>
       </box>
     </box>
   )

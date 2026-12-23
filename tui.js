@@ -1,6 +1,5 @@
 // @bun
 // src/tui.tsx
-import { createTextNode as _$createTextNode } from "@opentui/solid";
 import { use as _$use } from "@opentui/solid";
 import { effect as _$effect } from "@opentui/solid";
 import { insertNode as _$insertNode } from "@opentui/solid";
@@ -10,11 +9,11 @@ import { setProp as _$setProp } from "@opentui/solid";
 import { createElement as _$createElement } from "@opentui/solid";
 import { createComponent as _$createComponent } from "@opentui/solid";
 import { readdir as readdir2, stat as stat6 } from "fs/promises";
-import os3 from "os";
-import path5 from "path";
+import os4 from "os";
+import path6 from "path";
 import { Plugin, usePlugin } from "@opencode/plugin/tui";
-import { SyntaxStyle } from "@opentui/core";
-import { Match, Show, Switch, createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { ImageRenderable, SyntaxStyle, TextRenderable, createMarkdownCodeBlockRenderer, resolveImageRenderProtocol } from "@opentui/core";
+import { Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 
 // src/handlers/code.ts
 import { readFile, stat } from "fs/promises";
@@ -394,28 +393,555 @@ async function frameContent(dir, delays, verifyFiles) {
 
 // src/handlers/markdown.ts
 import { readFile as readFile5 } from "fs/promises";
+
+// src/lib/diagram.ts
+import { createHash as createHash2 } from "crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import os2 from "os";
+import path2 from "path";
+import { fileURLToPath } from "url";
+import { Resvg, initWasm } from "@resvg/resvg-wasm";
+import { renderMermaidASCII, renderMermaidSVG } from "beautiful-mermaid";
+var DIAGRAM_LANGUAGES = ["mermaid", "mmd", "svg", "dot", "graphviz", "d2"];
+var DIAGRAM_CACHE_DIR = path2.join(os2.tmpdir(), "opencode-file-viewer", "diagrams");
+var FENCE_DIAGRAM_RE = /(?:^|\n)[ \t]*`{3,}[ \t]*(?:mermaid|mmd|svg|dot|graphviz|d2)\b/i;
+var CJK_RE = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+var DARK_THEME = {
+  bg: "#0d1117",
+  fg: "#e6edf3",
+  line: "#8b949e",
+  accent: "#58a6ff",
+  muted: "#8b949e",
+  surface: "#161b22",
+  border: "#30363d",
+  font: "Arial",
+  padding: 32
+};
+var LIGHT_THEME = {
+  bg: "#ffffff",
+  fg: "#1f2328",
+  line: "#57606a",
+  accent: "#0969da",
+  muted: "#57606a",
+  surface: "#f6f8fa",
+  border: "#d0d7de",
+  font: "Arial",
+  padding: 32
+};
+var SYSTEM_FONT_PATHS = [
+  "/System/Library/Fonts/Supplemental/Arial.ttf",
+  "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+  "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+  "/System/Library/Fonts/SFNSMono.ttf",
+  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+  "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+  "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+  "/usr/share/fonts/TTF/DejaVuSans.ttf",
+  "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+  "C:\\Windows\\Fonts\\arial.ttf",
+  "C:\\Windows\\Fonts\\arialbd.ttf",
+  "C:\\Windows\\Fonts\\segoeui.ttf",
+  "C:\\Windows\\Fonts\\segoeuib.ttf"
+];
+var wasmInitPromise = null;
+var wasmReady = false;
+var cachedFontBuffers = null;
+var pngMemoryCache = new Map;
+function markdownHasDiagrams(markdown) {
+  return FENCE_DIAGRAM_RE.test(markdown);
+}
+function loadFontBuffers() {
+  if (cachedFontBuffers !== null)
+    return cachedFontBuffers;
+  const buffers = [];
+  for (const fontPath of SYSTEM_FONT_PATHS) {
+    try {
+      if (existsSync(fontPath)) {
+        buffers.push(new Uint8Array(readFileSync(fontPath)));
+      }
+    } catch {}
+  }
+  cachedFontBuffers = buffers;
+  return buffers;
+}
+function defaultFontFamily() {
+  if (existsSync("/System/Library/Fonts/Supplemental/Arial.ttf") || existsSync("C:\\Windows\\Fonts\\arial.ttf")) {
+    return "Arial";
+  }
+  if (existsSync("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") || existsSync("/usr/share/fonts/TTF/DejaVuSans.ttf")) {
+    return "DejaVu Sans";
+  }
+  if (existsSync("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")) {
+    return "Liberation Sans";
+  }
+  return "sans-serif";
+}
+async function ensureDiagramRendererReady() {
+  if (wasmReady)
+    return;
+  if (!wasmInitPromise) {
+    wasmInitPromise = (async () => {
+      try {
+        const wasmUrl = import.meta.resolve("@resvg/resvg-wasm/index_bg.wasm");
+        const wasmPath = fileURLToPath(wasmUrl);
+        const bytes = readFileSync(wasmPath);
+        try {
+          await initWasm(bytes);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.toLowerCase().includes("already initialized"))
+            throw err;
+        }
+        loadFontBuffers();
+        wasmReady = true;
+      } catch {
+        wasmInitPromise = null;
+      }
+    })();
+  }
+  await wasmInitPromise;
+}
+var LABELED_NODE_PATTERNS = [
+  /\b([A-Za-z_][\w-]*)(\[\["(?:[^"\\]|\\.)*"\]\]|\[\[[^\]]+\]\])/g,
+  /\b([A-Za-z_][\w-]*)(\(\["(?:[^"\\]|\\.)*"\]\)|\(\[[^\]]+\]\))/g,
+  /\b([A-Za-z_][\w-]*)(\[\("(?:[^"\\]|\\.)*"\)\]|\[\([^)]+\)\])/g,
+  /\b([A-Za-z_][\w-]*)(\(\("(?:[^"\\]|\\.)*"\)\)|\(\([^)]+\)\))/g,
+  /\b([A-Za-z_][\w-]*)(\{\{"(?:[^"\\]|\\.)*"\}\}|\{\{[^}]+\}\})/g,
+  /\b([A-Za-z_][\w-]*)(\["(?:[^"\\]|\\.)*"\]|\[[^\]\n]+\])/g,
+  /\b([A-Za-z_][\w-]*)(\("(?:[^"\\]|\\.)*"\)|\([^)\n]+\))/g,
+  /\b([A-Za-z_][\w-]*)(\{"(?:[^"\\]|\\.)*"\}|\{[^}\n]+\})/g,
+  /\b([A-Za-z_][\w-]*)(>"(?:[^"\\]|\\.)*"\]|>[^\]\n]+\])/g
+];
+var SKIP_FLOWCHART_LINE_RE = /^\s*(?:%%|flowchart\b|graph\b|subgraph\b|end\b|direction\b|style\b|classDef\b|class\b|linkStyle\b|click\b)/i;
+function maskNonBareRegions(line) {
+  const chars = [...line];
+  let i = 0;
+  while (i < chars.length) {
+    const ch = chars[i];
+    if (ch === '"') {
+      chars[i++] = " ";
+      while (i < chars.length) {
+        if (chars[i] === "\\" && i + 1 < chars.length) {
+          chars[i++] = " ";
+          chars[i++] = " ";
+          continue;
+        }
+        const c = chars[i];
+        chars[i++] = " ";
+        if (c === '"')
+          break;
+      }
+      continue;
+    }
+    if (ch === "|") {
+      chars[i++] = " ";
+      while (i < chars.length) {
+        const c = chars[i];
+        chars[i++] = " ";
+        if (c === "|")
+          break;
+      }
+      continue;
+    }
+    if (ch === "[" || ch === "(" || ch === "{") {
+      const close = ch === "[" ? "]" : ch === "(" ? ")" : "}";
+      let depth = 1;
+      chars[i++] = " ";
+      while (i < chars.length && depth > 0) {
+        if (chars[i] === '"') {
+          chars[i++] = " ";
+          while (i < chars.length) {
+            if (chars[i] === "\\" && i + 1 < chars.length) {
+              chars[i++] = " ";
+              chars[i++] = " ";
+              continue;
+            }
+            const c = chars[i];
+            chars[i++] = " ";
+            if (c === '"')
+              break;
+          }
+          continue;
+        }
+        if (chars[i] === ch)
+          depth++;
+        else if (chars[i] === close)
+          depth--;
+        chars[i++] = " ";
+      }
+      continue;
+    }
+    i++;
+  }
+  return chars.join("");
+}
+function normalizeMermaidFlowchart(source) {
+  const trimmed = source.trim();
+  if (!/^(?:flowchart|graph)\b/i.test(trimmed))
+    return source;
+  const lines = source.split(`
+`);
+  const labeledDefs = new Map;
+  for (const line of lines) {
+    if (SKIP_FLOWCHART_LINE_RE.test(line))
+      continue;
+    for (const pattern of LABELED_NODE_PATTERNS) {
+      pattern.lastIndex = 0;
+      let match;
+      while ((match = pattern.exec(line)) !== null) {
+        const id = match[1];
+        const full = match[0];
+        if (!labeledDefs.has(id)) {
+          labeledDefs.set(id, full);
+        }
+      }
+    }
+  }
+  if (labeledDefs.size === 0)
+    return source;
+  const defined = new Set;
+  const outLines = lines.map((line) => {
+    if (SKIP_FLOWCHART_LINE_RE.test(line))
+      return line;
+    const masked = maskNonBareRegions(line);
+    const edits = [];
+    const tokenRe = /\b([A-Za-z_][\w-]*)\b/g;
+    let match;
+    while ((match = tokenRe.exec(masked)) !== null) {
+      const id = match[1];
+      const def = labeledDefs.get(id);
+      if (!def || defined.has(id))
+        continue;
+      const end = match.index + id.length;
+      const nextRawChar = line[end];
+      if (nextRawChar === "[" || nextRawChar === "(" || nextRawChar === "{" || nextRawChar === ">") {
+        defined.add(id);
+        continue;
+      }
+      if (match.index >= 3 && line.slice(match.index - 3, match.index) === ":::") {
+        continue;
+      }
+      defined.add(id);
+      edits.push({ start: match.index, end, replacement: def });
+    }
+    if (edits.length === 0)
+      return line;
+    let updated = line;
+    for (let i = edits.length - 1;i >= 0; i--) {
+      const edit = edits[i];
+      updated = updated.slice(0, edit.start) + edit.replacement + updated.slice(edit.end);
+    }
+    return updated;
+  });
+  return outLines.join(`
+`);
+}
+function hexToRgb(hex) {
+  const clean = hex.replace("#", "");
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  return [
+    Number.parseInt(full.slice(0, 2), 16),
+    Number.parseInt(full.slice(2, 4), 16),
+    Number.parseInt(full.slice(4, 6), 16)
+  ];
+}
+function mixHex(c1, pct, c2) {
+  const [r1, g1, b1] = hexToRgb(c1);
+  const [r2, g2, b2] = hexToRgb(c2);
+  const t = Math.max(0, Math.min(1, pct / 100));
+  const r = Math.round(r1 * t + r2 * (1 - t));
+  const g = Math.round(g1 * t + g2 * (1 - t));
+  const b = Math.round(b1 * t + b2 * (1 - t));
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+}
+var COLOR_MIX_RE = /color-mix\(\s*in\s+srgb\s*,\s*(#[0-9a-fA-F]{3,6})\s+(\d+(?:\.\d+)?)%\s*,\s*(#[0-9a-fA-F]{3,6})\s*\)/gi;
+function inlineSvgCssVars(svg) {
+  const vars = new Map;
+  const svgStyleMatch = svg.match(/<svg[^>]*\sstyle="([^"]*)"/);
+  if (svgStyleMatch) {
+    for (const m of svgStyleMatch[1].matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) {
+      vars.set(m[1], m[2].trim());
+    }
+  }
+  for (const styleBlock of svg.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)) {
+    for (const m of styleBlock[1].matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) {
+      if (!vars.has(m[1]))
+        vars.set(m[1], m[2].trim());
+    }
+  }
+  const resolveExpr = (expr, depth = 0) => {
+    if (depth > 8)
+      return expr;
+    let out = expr.trim();
+    for (let i = 0;i < 8; i++) {
+      const next = out.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^()]+(?:\([^()]*\)[^()]*)*))?\)/g, (full, name, fallback) => {
+        const val = vars.get(name);
+        if (val !== undefined)
+          return resolveExpr(val, depth + 1);
+        if (fallback !== undefined)
+          return resolveExpr(fallback, depth + 1);
+        return full;
+      });
+      if (next === out)
+        break;
+      out = next;
+    }
+    return out.replace(COLOR_MIX_RE, (_m, c1, pct, c2) => mixHex(c1, Number.parseFloat(pct), c2));
+  };
+  const resolved = new Map;
+  for (const [key, value] of vars) {
+    resolved.set(key, resolveExpr(value));
+  }
+  let output = svg.replace(/<style[^>]*>[\s\S]*?<\/style>/g, (block) => block.replace(/@import[^;]+;/g, ""));
+  output = output.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*[^)]+)?\)/g, (full, name) => resolved.get(name) ?? full);
+  output = output.replace(COLOR_MIX_RE, (_m, c1, pct, c2) => mixHex(c1, Number.parseFloat(pct), c2));
+  return output;
+}
+function extractSvgDimensions(svg) {
+  const openTag = svg.match(/<svg\b[^>]*>/i)?.[0] ?? "";
+  const wMatch = openTag.match(/\bwidth="([0-9.]+)/i);
+  const hMatch = openTag.match(/\bheight="([0-9.]+)/i);
+  if (wMatch && hMatch) {
+    const w = Number.parseFloat(wMatch[1]);
+    const h = Number.parseFloat(hMatch[1]);
+    if (w > 0 && h > 0)
+      return { width: w, height: h };
+  }
+  const vbMatch = openTag.match(/\bviewBox="[-\d.]+\s+[-\d.]+\s+([0-9.]+)\s+([0-9.]+)"/i);
+  if (vbMatch) {
+    const w = Number.parseFloat(vbMatch[1]);
+    const h = Number.parseFloat(vbMatch[2]);
+    if (w > 0 && h > 0)
+      return { width: w, height: h };
+  }
+  return { width: 800, height: 450 };
+}
+function renderMermaidToSvg(source, themeMode = "dark") {
+  const normalized = normalizeMermaidFlowchart(source);
+  const baseTheme = themeMode === "light" ? LIGHT_THEME : DARK_THEME;
+  const rawSvg = renderMermaidSVG(normalized, {
+    ...baseTheme,
+    font: defaultFontFamily()
+  });
+  const svg = inlineSvgCssVars(rawSvg);
+  const { width, height } = extractSvgDimensions(svg);
+  return { svg, width, height };
+}
+function renderExternalCliSvg(command, input) {
+  try {
+    const proc = Bun.spawnSync(command, {
+      stdin: new TextEncoder().encode(input),
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 5000
+    });
+    if (proc.exitCode !== 0)
+      return null;
+    const rawSvg = new TextDecoder().decode(proc.stdout);
+    if (!rawSvg.includes("<svg"))
+      return null;
+    const svg = inlineSvgCssVars(rawSvg);
+    const { width, height } = extractSvgDimensions(svg);
+    return { svg, width, height };
+  } catch {
+    return null;
+  }
+}
+function renderDiagramToSvg(language, source, themeMode = "dark") {
+  const lang = language.trim().toLowerCase();
+  const trimmed = source.trim();
+  if (!trimmed)
+    return null;
+  if (lang === "mermaid" || lang === "mmd") {
+    try {
+      return renderMermaidToSvg(trimmed, themeMode);
+    } catch {
+      return null;
+    }
+  }
+  if (lang === "svg") {
+    if (!/<svg\b/i.test(trimmed))
+      return null;
+    const svg = inlineSvgCssVars(trimmed);
+    const { width, height } = extractSvgDimensions(svg);
+    return { svg, width, height };
+  }
+  if (lang === "dot" || lang === "graphviz") {
+    const dot = Bun.which("dot");
+    if (!dot)
+      return null;
+    return renderExternalCliSvg([dot, "-Tsvg"], trimmed);
+  }
+  if (lang === "d2") {
+    const d2 = Bun.which("d2");
+    if (!d2)
+      return null;
+    const themeFlag = themeMode === "light" ? "--theme=0" : "--theme=200";
+    return renderExternalCliSvg([d2, themeFlag, "-", "-"], trimmed);
+  }
+  return null;
+}
+function renderDiagramAscii(language, source) {
+  const lang = language.trim().toLowerCase();
+  if (lang !== "mermaid" && lang !== "mmd")
+    return null;
+  const trimmed = source.trim();
+  if (!trimmed)
+    return null;
+  try {
+    const normalized = normalizeMermaidFlowchart(trimmed);
+    const ascii = renderMermaidASCII(normalized, { colorMode: "none" });
+    return ascii.trim().length > 0 ? ascii : null;
+  } catch {
+    return null;
+  }
+}
+function rasterizeWithRsvgConvert(svg, targetWidth, background) {
+  const bin = Bun.which("rsvg-convert");
+  if (!bin)
+    return null;
+  try {
+    const proc = Bun.spawnSync([bin, "--format=png", `--width=${targetWidth}`, "--keep-aspect-ratio", `--background-color=${background}`], {
+      stdin: new TextEncoder().encode(svg),
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 5000
+    });
+    if (proc.exitCode !== 0 || proc.stdout.byteLength === 0)
+      return null;
+    return new Uint8Array(proc.stdout);
+  } catch {
+    return null;
+  }
+}
+function renderSvgToPngSync(svg, options = {}) {
+  const { width, height } = extractSvgDimensions(svg);
+  const background = options.background ?? "#0d1117";
+  const maxWidth = options.maxWidth ?? 1600;
+  const targetWidth = Math.max(200, Math.min(maxWidth, Math.round(width * 2)));
+  const targetHeight = Math.max(1, Math.round(height / width * targetWidth));
+  const hash = createHash2("sha1").update(svg).update(String(targetWidth)).update(background).digest("hex").slice(0, 20);
+  const memHit = pngMemoryCache.get(hash);
+  if (memHit && existsSync(memHit.path))
+    return memHit;
+  const outPath = path2.join(DIAGRAM_CACHE_DIR, `${hash}.png`);
+  try {
+    if (statSync(outPath).isFile()) {
+      const entry = { path: outPath, width: targetWidth, height: targetHeight };
+      pngMemoryCache.set(hash, entry);
+      return entry;
+    }
+  } catch {}
+  let pngBytes = null;
+  if (CJK_RE.test(svg)) {
+    pngBytes = rasterizeWithRsvgConvert(svg, targetWidth, background);
+  }
+  if (!pngBytes && wasmReady) {
+    try {
+      const resvg = new Resvg(svg, {
+        background,
+        fitTo: { mode: "width", value: targetWidth },
+        font: {
+          fontBuffers: loadFontBuffers(),
+          loadSystemFonts: false,
+          defaultFontFamily: defaultFontFamily()
+        }
+      });
+      const rendered = resvg.render();
+      pngBytes = rendered.asPng();
+    } catch {
+      pngBytes = null;
+    }
+  }
+  if (!pngBytes) {
+    pngBytes = rasterizeWithRsvgConvert(svg, targetWidth, background);
+  }
+  if (!pngBytes || pngBytes.byteLength === 0)
+    return null;
+  try {
+    mkdirSync(DIAGRAM_CACHE_DIR, { recursive: true });
+    writeFileSync(outPath, pngBytes);
+    const entry = { path: outPath, width: targetWidth, height: targetHeight };
+    pngMemoryCache.set(hash, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+function computeDiagramCellSize(input) {
+  const availCols = Math.max(24, Math.floor(input.panelWidth) - 4);
+  const hasPixelRes = Boolean(input.resolution) && (input.resolution?.width ?? 0) > 0 && (input.resolution?.height ?? 0) > 0 && (input.terminalWidth ?? 0) > 0 && (input.terminalHeight ?? 0) > 0;
+  let cellAspectRatio = 2;
+  let displayCols = availCols;
+  if (hasPixelRes) {
+    const cellW = input.resolution.width / input.terminalWidth;
+    const cellH = input.resolution.height / input.terminalHeight;
+    if (cellW > 0 && cellH > 0) {
+      cellAspectRatio = cellH / cellW;
+      const naturalCols = Math.ceil(input.svgWidth * 1.25 / cellW);
+      displayCols = Math.max(20, Math.min(availCols, naturalCols));
+    }
+  }
+  const maxRows = input.maxRows ?? 44;
+  const aspect = input.svgWidth > 0 ? input.svgHeight / input.svgWidth : 0.5;
+  let rows = Math.max(6, Math.ceil(aspect * displayCols / cellAspectRatio));
+  if (rows > maxRows) {
+    rows = maxRows;
+  }
+  return { width: displayCols, height: rows };
+}
+
+// src/handlers/markdown.ts
 var EXTENSIONS4 = ["md", "markdown", "mdx"];
 var markdownHandler = {
   id: "markdown",
   extensions: EXTENSIONS4,
   async load(path) {
-    return { kind: "markdown", content: await readFile5(path, "utf8") };
+    const content = await readFile5(path, "utf8");
+    if (markdownHasDiagrams(content)) {
+      await ensureDiagramRendererReady();
+    }
+    return { kind: "markdown", content };
+  }
+};
+
+// src/handlers/mermaid.ts
+import { readFile as readFile6 } from "fs/promises";
+var EXTENSIONS5 = ["mmd", "mermaid"];
+var mermaidHandler = {
+  id: "mermaid",
+  extensions: EXTENSIONS5,
+  async load(file, target) {
+    const source = await readFile6(file, "utf8");
+    await ensureDiagramRendererReady();
+    try {
+      const rendered = renderMermaidToSvg(source, "dark");
+      const png = renderSvgToPngSync(rendered.svg, {
+        maxWidth: Math.max(1200, target?.longEdge ?? 1600),
+        background: "#0d1117"
+      });
+      if (png)
+        return { kind: "image", path: png.path };
+    } catch {}
+    return { kind: "code", content: source, filetype: "mermaid" };
   }
 };
 
 // src/handlers/office.ts
-import { existsSync } from "fs";
+import { existsSync as existsSync2 } from "fs";
 import { stat as stat5 } from "fs/promises";
-import path2 from "path";
-var EXTENSIONS5 = ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "odt", "ods", "odp", "rtf", "svg"];
+import path3 from "path";
+var EXTENSIONS6 = ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "odt", "ods", "odp", "rtf", "svg"];
 function sofficeBinary() {
   return Bun.which("soffice") ?? (process.platform === "win32" ? [
-    path2.join(process.env["PROGRAMFILES"] ?? "C:\\Program Files", "LibreOffice", "program", "soffice.exe"),
-    path2.join(process.env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "LibreOffice", "program", "soffice.exe")
-  ].find((candidate) => existsSync(candidate)) : "/Applications/LibreOffice.app/Contents/MacOS/soffice");
+    path3.join(process.env["PROGRAMFILES"] ?? "C:\\Program Files", "LibreOffice", "program", "soffice.exe"),
+    path3.join(process.env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "LibreOffice", "program", "soffice.exe")
+  ].find((candidate) => existsSync2(candidate)) : "/Applications/LibreOffice.app/Contents/MacOS/soffice");
 }
 async function convertToPdf(file, key) {
-  const base = path2.basename(file, path2.extname(file));
+  const base = path3.basename(file, path3.extname(file));
   const existing = await cachedFile(key, `${base}.pdf`);
   if (existing)
     return existing;
@@ -438,13 +964,13 @@ async function convertToPdf(file, key) {
   } finally {
     clearTimeout(timeout);
   }
-  const converted = path2.join(dir, `${base}.pdf`);
+  const converted = path3.join(dir, `${base}.pdf`);
   await stat5(converted);
   return converted;
 }
 var officeHandler = {
   id: "office",
-  extensions: EXTENSIONS5,
+  extensions: EXTENSIONS6,
   async load(file) {
     const key = await fileKey(file);
     const pdf = await convertToPdf(file, key);
@@ -457,6 +983,7 @@ var handlers = [
   imageHandler,
   documentHandler,
   officeHandler,
+  mermaidHandler,
   markdownHandler,
   dataHandler,
   codeHandler
@@ -484,7 +1011,7 @@ var FileViewerRpc = {
 };
 
 // src/lib/grammars.ts
-import path3 from "path";
+import path4 from "path";
 import { addDefaultParsers } from "@opentui/core";
 var GRAMMARS = [
   { filetype: "python", wasm: "python", aliases: ["py"] },
@@ -501,20 +1028,20 @@ var GRAMMARS = [
   { filetype: "toml", wasm: "toml", aliases: [] }
 ];
 function registerGrammars(pluginDirectory) {
-  const grammars = path3.join(pluginDirectory, "assets", "grammars");
+  const grammars = path4.join(pluginDirectory, "assets", "grammars");
   addDefaultParsers(GRAMMARS.map((grammar) => ({
     filetype: grammar.filetype,
     aliases: [...grammar.aliases],
-    wasm: path3.join(grammars, grammar.filetype, `tree-sitter-${grammar.wasm}.wasm`),
-    queries: { highlights: [path3.join(grammars, grammar.filetype, "highlights.scm")] }
+    wasm: path4.join(grammars, grammar.filetype, `tree-sitter-${grammar.wasm}.wasm`),
+    queries: { highlights: [path4.join(grammars, grammar.filetype, "highlights.scm")] }
   })));
 }
 
 // src/lib/local-link.ts
-import { statSync } from "fs";
-import os2 from "os";
-import path4 from "path";
-import { fileURLToPath } from "url";
+import { statSync as statSync2 } from "fs";
+import os3 from "os";
+import path5 from "path";
+import { fileURLToPath as fileURLToPath2 } from "url";
 var KNOWN_NON_FILE_SCHEMES = /^(?:https?|mailto|tel|sms|data|javascript|vbscript|blob|about|ftp|ftps|ssh|git|ws|wss|urn|geo|magnet|chrome|edge|vscode|cursor|obsidian|slack|discord|zoommtg|itms-apps|opencode|conversation|sidecar):/i;
 var GENERIC_AUTHORITY_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 var GENERIC_OPAQUE_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]+):(.*)$/;
@@ -531,16 +1058,16 @@ function parseLineFragment(hash) {
 }
 function isRegularFile(candidate) {
   try {
-    return statSync(candidate).isFile();
+    return statSync2(candidate).isFile();
   } catch {
     return false;
   }
 }
 function expandHome(rawPath) {
   if (rawPath === "~")
-    return os2.homedir();
+    return os3.homedir();
   if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
-    return path4.join(os2.homedir(), rawPath.slice(2));
+    return path5.join(os3.homedir(), rawPath.slice(2));
   }
   return rawPath;
 }
@@ -568,17 +1095,17 @@ function resolveFileUri(raw) {
   url.search = "";
   let candidate;
   try {
-    candidate = fileURLToPath(url);
+    candidate = fileURLToPath2(url);
   } catch {
     return null;
   }
-  const normalized = path4.resolve(candidate);
+  const normalized = path5.resolve(candidate);
   if (isRegularFile(normalized))
     return buildResult(normalized, line);
   if (line === undefined) {
     const suffixMatch = LINE_SUFFIX_RE.exec(candidate);
     if (suffixMatch) {
-      const stripped = path4.resolve(candidate.slice(0, suffixMatch.index));
+      const stripped = path5.resolve(candidate.slice(0, suffixMatch.index));
       const suffixLine = Number.parseInt(suffixMatch[1], 10);
       if (isRegularFile(stripped)) {
         return buildResult(stripped, Number.isSafeInteger(suffixLine) && suffixLine > 0 ? suffixLine : undefined);
@@ -591,13 +1118,13 @@ function resolveCandidatePath(rawPath, baseDir, line) {
   if (!rawPath)
     return null;
   const base = baseDir ?? process.cwd();
-  const direct = path4.resolve(base, expandHome(rawPath));
+  const direct = path5.resolve(base, expandHome(rawPath));
   if (isRegularFile(direct))
     return buildResult(direct, line);
   if (rawPath.includes("%")) {
     const decoded = safeDecodeURIComponent(rawPath);
     if (decoded && decoded !== rawPath) {
-      const decodedPath = path4.resolve(base, expandHome(decoded));
+      const decodedPath = path5.resolve(base, expandHome(decoded));
       if (isRegularFile(decodedPath))
         return buildResult(decodedPath, line);
     }
@@ -739,9 +1266,10 @@ function installLocalLinkClickInterceptor(rawRenderer, options) {
 var PANEL_NAME = "fileviewer.view";
 var COMMAND_PREFIX = "fileviewer.";
 registerGrammars(import.meta.dir);
+ensureDiagramRendererReady();
 function expandPath(raw, base) {
-  const expanded = raw.startsWith("~") ? path5.join(os3.homedir(), raw.slice(1)) : raw;
-  return path5.resolve(base ?? process.cwd(), expanded);
+  const expanded = raw.startsWith("~") ? path6.join(os4.homedir(), raw.slice(1)) : raw;
+  return path6.resolve(base ?? process.cwd(), expanded);
 }
 async function isFile(file) {
   try {
@@ -781,7 +1309,7 @@ async function pickFile(directory, context) {
     return ext !== undefined && knownExtensions.includes(ext);
   }).slice(0, 500).sort((a, b) => a.name.localeCompare(b.name)).map((entry) => ({
     title: entry.name,
-    value: path5.join(dir, entry.name)
+    value: path6.join(dir, entry.name)
   }));
   if (options.length === 0) {
     context.ui.toast.show({
@@ -868,6 +1396,7 @@ function Viewer(props) {
   const [pageImage, setPageImage] = createSignal();
   const [pageBusy, setPageBusy] = createSignal(false);
   const [fileLabel, setFileLabel] = createSignal("");
+  const [rawDiagrams, setRawDiagrams] = createSignal(false);
   let scrollbox;
   let style;
   let loadSeq = 0;
@@ -1082,6 +1611,14 @@ function Viewer(props) {
         bind: "f",
         run: () => props.panel.toggleFullscreen()
       }, {
+        id: `${COMMAND_PREFIX}diagrams.raw`,
+        title: "Toggle raw diagram source",
+        bind: "r",
+        run: () => {
+          if (content()?.kind === "markdown")
+            setRawDiagrams((value) => !value);
+        }
+      }, {
         id: `${COMMAND_PREFIX}open`,
         title: "Open externally",
         bind: "o",
@@ -1116,7 +1653,7 @@ function Viewer(props) {
       setError("no file selected \u2014 use /view <path>");
       return;
     }
-    setFileLabel(path5.basename(file));
+    setFileLabel(path6.basename(file));
     setStatus("loading");
     setContent(undefined);
     setError("");
@@ -1124,6 +1661,7 @@ function Viewer(props) {
     setPageCount(0);
     setPageImage(undefined);
     setPageBusy(false);
+    setRawDiagrams(false);
     scrollbox?.scrollTo(0);
     try {
       const handler = pickHandler(file);
@@ -1185,6 +1723,62 @@ function Viewer(props) {
     const kind = content()?.kind;
     return kind === "pages" || kind === "animation";
   };
+  const markdownRenderNode = createMemo(() => {
+    if (rawDiagrams())
+      return;
+    const panelWidth = props.panel.width;
+    const themeMode = context.themeMode === "light" ? "light" : "dark";
+    const renderer = context.renderer;
+    const hasResolution = Boolean(renderer.resolution && renderer.resolution.width > 0 && renderer.resolution.height > 0);
+    const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasResolution);
+    const supportsPixelImages = protocol !== "blocks";
+    const background = themeMode === "light" ? "#ffffff" : "#0d1117";
+    const renderers = {};
+    for (const lang of DIAGRAM_LANGUAGES) {
+      renderers[lang] = (token) => {
+        if (supportsPixelImages) {
+          const rendered = renderDiagramToSvg(lang, token.text, themeMode);
+          if (rendered) {
+            const png = renderSvgToPngSync(rendered.svg, {
+              maxWidth: 1600,
+              background
+            });
+            if (png) {
+              const size = computeDiagramCellSize({
+                svgWidth: rendered.width,
+                svgHeight: rendered.height,
+                panelWidth,
+                terminalWidth: renderer.terminalWidth,
+                terminalHeight: renderer.terminalHeight,
+                resolution: renderer.resolution
+              });
+              return new ImageRenderable(renderer, {
+                source: png.path,
+                fit: "fit",
+                protocol: "auto",
+                width: size.width,
+                height: size.height,
+                marginTop: 1,
+                marginBottom: 1
+              });
+            }
+          }
+        }
+        const ascii = renderDiagramAscii(lang, token.text);
+        if (ascii) {
+          return new TextRenderable(renderer, {
+            content: ascii,
+            fg: themeMode === "light" ? "#1f2328" : "#d4d4d4",
+            wrapMode: "none",
+            marginTop: 1,
+            marginBottom: 1
+          });
+        }
+        return;
+      };
+    }
+    return createMarkdownCodeBlockRenderer(renderers);
+  });
   const pageInfo = () => {
     const loaded = content();
     if (loaded?.kind === "pages")
@@ -1263,14 +1857,14 @@ function Viewer(props) {
               },
               get fallback() {
                 return (() => {
-                  var _el$18 = _$createElement("box"), _el$19 = _$createElement("text");
-                  _$insertNode(_el$18, _el$19);
-                  _$setProp(_el$18, "justifyContent", "center");
-                  _$setProp(_el$18, "alignItems", "center");
-                  _$setProp(_el$18, "flexGrow", 1);
-                  _$setProp(_el$19, "fg", "#8b949e");
-                  _$insert(_el$19, () => pageBusy() ? "rendering page\u2026" : "");
-                  return _el$18;
+                  var _el$17 = _$createElement("box"), _el$18 = _$createElement("text");
+                  _$insertNode(_el$17, _el$18);
+                  _$setProp(_el$17, "justifyContent", "center");
+                  _$setProp(_el$17, "alignItems", "center");
+                  _$setProp(_el$17, "flexGrow", 1);
+                  _$setProp(_el$18, "fg", "#8b949e");
+                  _$insert(_el$18, () => pageBusy() ? "rendering page\u2026" : "");
+                  return _el$17;
                 })();
               },
               get children() {
@@ -1299,7 +1893,15 @@ function Viewer(props) {
             _$setProp(_el$0, "height", "100%");
             _$setProp(_el$1, "syntaxStyle", style);
             _$setProp(_el$1, "conceal", true);
-            _$effect((_$p) => _$setProp(_el$1, "content", content().content, _$p));
+            _$effect((_p$) => {
+              var _v$ = content().content, _v$2 = markdownRenderNode();
+              _v$ !== _p$.e && (_p$.e = _$setProp(_el$1, "content", _v$, _p$.e));
+              _v$2 !== _p$.t && (_p$.t = _$setProp(_el$1, "renderNode", _v$2, _p$.t));
+              return _p$;
+            }, {
+              e: undefined,
+              t: undefined
+            });
             return _el$0;
           }
         }), _$createComponent(Match, {
@@ -1315,9 +1917,9 @@ function Viewer(props) {
             _$setProp(_el$10, "height", "100%");
             _$setProp(_el$11, "syntaxStyle", style);
             _$effect((_p$) => {
-              var _v$ = content().content, _v$2 = content().filetype;
-              _v$ !== _p$.e && (_p$.e = _$setProp(_el$11, "content", _v$, _p$.e));
-              _v$2 !== _p$.t && (_p$.t = _$setProp(_el$11, "filetype", _v$2, _p$.t));
+              var _v$3 = content().content, _v$4 = content().filetype;
+              _v$3 !== _p$.e && (_p$.e = _$setProp(_el$11, "content", _v$3, _p$.e));
+              _v$4 !== _p$.t && (_p$.t = _$setProp(_el$11, "filetype", _v$4, _p$.t));
               return _p$;
             }, {
               e: undefined,
@@ -1356,8 +1958,11 @@ function Viewer(props) {
         return _el$15;
       }
     }), _el$16);
-    _$insertNode(_el$16, _$createTextNode(`\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close`));
     _$setProp(_el$16, "fg", "#484f58");
+    _$insert(_el$16, (() => {
+      var _c$ = _$memo(() => content()?.kind === "markdown");
+      return () => _c$() ? `\u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 r ${rawDiagrams() ? "diagrams" : "raw"} \xB7 f full \xB7 o open \xB7 esc close` : "\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close";
+    })());
     return _el$;
   })();
 }
