@@ -407,15 +407,15 @@ var DIAGRAM_CACHE_DIR = path2.join(os2.tmpdir(), "opencode-file-viewer", "diagra
 var FENCE_DIAGRAM_RE = /(?:^|\n)[ \t]*`{3,}[ \t]*(?:mermaid|mmd|svg|dot|graphviz|d2)\b/i;
 var CJK_RE = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
 var DARK_THEME = {
-  bg: "#0d1117",
-  fg: "#e6edf3",
-  line: "#8b949e",
+  bg: "#11161d",
+  fg: "#f0f6fc",
+  line: "#9da7b3",
   accent: "#58a6ff",
-  muted: "#8b949e",
-  surface: "#161b22",
-  border: "#30363d",
+  muted: "#b1bac4",
+  surface: "#1c232d",
+  border: "#485463",
   font: "Arial",
-  padding: 32
+  padding: 20
 };
 var LIGHT_THEME = {
   bg: "#ffffff",
@@ -424,9 +424,9 @@ var LIGHT_THEME = {
   accent: "#0969da",
   muted: "#57606a",
   surface: "#f6f8fa",
-  border: "#d0d7de",
+  border: "#b8c1cc",
   font: "Arial",
-  padding: 32
+  padding: 20
 };
 var SYSTEM_FONT_PATHS = [
   "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -821,9 +821,9 @@ function rasterizeWithRsvgConvert(svg, targetWidth, background) {
 }
 function renderSvgToPngSync(svg, options = {}) {
   const { width, height } = extractSvgDimensions(svg);
-  const background = options.background ?? "#0d1117";
-  const maxWidth = options.maxWidth ?? 1600;
-  const targetWidth = Math.max(200, Math.min(maxWidth, Math.round(width * 2)));
+  const background = options.background ?? "#11161d";
+  const maxWidth = options.maxWidth ?? 2400;
+  const targetWidth = Math.max(400, Math.min(maxWidth, Math.round(width * 2.5)));
   const targetHeight = Math.max(1, Math.round(height / width * targetWidth));
   const hash = createHash2("sha1").update(svg).update(String(targetWidth)).update(background).digest("hex").slice(0, 20);
   const memHit = pngMemoryCache.get(hash);
@@ -877,23 +877,25 @@ function computeDiagramCellSize(input) {
   const availCols = Math.max(24, Math.floor(input.panelWidth) - 4);
   const hasPixelRes = Boolean(input.resolution) && (input.resolution?.width ?? 0) > 0 && (input.resolution?.height ?? 0) > 0 && (input.terminalWidth ?? 0) > 0 && (input.terminalHeight ?? 0) > 0;
   let cellAspectRatio = 2;
-  let displayCols = availCols;
   if (hasPixelRes) {
     const cellW = input.resolution.width / input.terminalWidth;
     const cellH = input.resolution.height / input.terminalHeight;
     if (cellW > 0 && cellH > 0) {
       cellAspectRatio = cellH / cellW;
-      const naturalCols = Math.ceil(input.svgWidth * 1.25 / cellW);
-      displayCols = Math.max(20, Math.min(availCols, naturalCols));
     }
   }
-  const maxRows = input.maxRows ?? 44;
+  const zoom = Math.max(0.5, Math.min(2.5, input.zoom ?? 1));
+  const svgUnitsPerRow = 14 / zoom;
+  const naturalCols = Math.ceil(input.svgWidth / svgUnitsPerRow * cellAspectRatio);
+  const displayCols = Math.max(28, Math.min(availCols, naturalCols));
+  const maxRows = input.maxRows ?? 72;
   const aspect = input.svgWidth > 0 ? input.svgHeight / input.svgWidth : 0.5;
-  let rows = Math.max(6, Math.ceil(aspect * displayCols / cellAspectRatio));
-  if (rows > maxRows) {
-    rows = maxRows;
+  const idealRows = Math.max(8, Math.ceil(aspect * displayCols / cellAspectRatio));
+  if (idealRows <= maxRows) {
+    return { width: displayCols, height: idealRows };
   }
-  return { width: displayCols, height: rows };
+  const clampedCols = Math.max(24, Math.round(maxRows * cellAspectRatio / aspect));
+  return { width: Math.min(displayCols, clampedCols), height: maxRows };
 }
 
 // src/handlers/markdown.ts
@@ -922,8 +924,8 @@ var mermaidHandler = {
     try {
       const rendered = renderMermaidToSvg(source, "dark");
       const png = renderSvgToPngSync(rendered.svg, {
-        maxWidth: Math.max(1200, target?.longEdge ?? 1600),
-        background: "#0d1117"
+        maxWidth: Math.max(1600, target?.longEdge ?? 2400),
+        background: "#11161d"
       });
       if (png)
         return { kind: "image", path: png.path };
@@ -1400,6 +1402,7 @@ function Viewer(props) {
   const [pageBusy, setPageBusy] = createSignal(false);
   const [fileLabel, setFileLabel] = createSignal("");
   const [rawDiagrams, setRawDiagrams] = createSignal(false);
+  const [diagramZoom, setDiagramZoom] = createSignal(1);
   const [markdownEl, setMarkdownEl] = createSignal();
   let scrollbox;
   let style;
@@ -1623,6 +1626,38 @@ function Viewer(props) {
             setRawDiagrams((value) => !value);
         }
       }, {
+        id: `${COMMAND_PREFIX}diagrams.zoom.in`,
+        title: "Zoom diagrams in",
+        bind: "+",
+        run: () => {
+          if (content()?.kind === "markdown")
+            setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100));
+        }
+      }, {
+        id: `${COMMAND_PREFIX}diagrams.zoom.in.eq`,
+        title: "Zoom diagrams in",
+        bind: "=",
+        run: () => {
+          if (content()?.kind === "markdown")
+            setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100));
+        }
+      }, {
+        id: `${COMMAND_PREFIX}diagrams.zoom.out`,
+        title: "Zoom diagrams out",
+        bind: "-",
+        run: () => {
+          if (content()?.kind === "markdown")
+            setDiagramZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100));
+        }
+      }, {
+        id: `${COMMAND_PREFIX}diagrams.zoom.reset`,
+        title: "Reset diagram zoom",
+        bind: "0",
+        run: () => {
+          if (content()?.kind === "markdown")
+            setDiagramZoom(1);
+        }
+      }, {
         id: `${COMMAND_PREFIX}open`,
         title: "Open externally",
         bind: "o",
@@ -1666,6 +1701,7 @@ function Viewer(props) {
     setPageImage(undefined);
     setPageBusy(false);
     setRawDiagrams(false);
+    setDiagramZoom(1);
     setMarkdownEl(undefined);
     scrollbox?.scrollTo(0);
     try {
@@ -1732,12 +1768,13 @@ function Viewer(props) {
     if (rawDiagrams())
       return;
     const panelWidth = props.panel.width;
+    const zoom = diagramZoom();
     const themeMode = context.themeMode === "light" ? "light" : "dark";
     const renderer = context.renderer;
     const hasResolution = Boolean(renderer.resolution && renderer.resolution.width > 0 && renderer.resolution.height > 0);
     const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasResolution);
     const supportsPixelImages = protocol !== "blocks";
-    const background = themeMode === "light" ? "#ffffff" : "#0d1117";
+    const background = themeMode === "light" ? "#ffffff" : "#11161d";
     const renderCodeBlock = (block) => {
       if (block.kind !== "code" && block.type !== "code")
         return;
@@ -1751,7 +1788,7 @@ function Viewer(props) {
         const rendered = renderDiagramToSvg(lang, source, themeMode);
         if (rendered) {
           const png = renderSvgToPngSync(rendered.svg, {
-            maxWidth: 1600,
+            maxWidth: 2400,
             background
           });
           if (png) {
@@ -1761,7 +1798,8 @@ function Viewer(props) {
               panelWidth,
               terminalWidth: renderer.terminalWidth,
               terminalHeight: renderer.terminalHeight,
-              resolution: renderer.resolution
+              resolution: renderer.resolution,
+              zoom
             });
             return new ImageRenderable(renderer, {
               source: png.path,
@@ -1977,7 +2015,7 @@ function Viewer(props) {
     _$setProp(_el$16, "fg", "#484f58");
     _$insert(_el$16, (() => {
       var _c$ = _$memo(() => content()?.kind === "markdown");
-      return () => _c$() ? `\u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 r ${rawDiagrams() ? "diagrams" : "raw"} \xB7 f full \xB7 o open \xB7 esc close` : "\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close";
+      return () => _c$() ? `\u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 +/- zoom \xB7 r ${rawDiagrams() ? "diagrams" : "raw"} \xB7 f full \xB7 o open \xB7 esc close` : "\u2190\u2192 page \xB7 \u2191\u2193/j-k scroll \xB7 pgup/dn \xB7 f full \xB7 o open \xB7 esc close";
     })());
     return _el$;
   })();

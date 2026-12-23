@@ -158,28 +158,52 @@ describe("helpers and handlers", () => {
     expect(markdownHasDiagrams("```ts\nconst a = 1\n```")).toBe(false)
   })
 
-  test("computeDiagramCellSize preserves aspect ratio and respects bounds", () => {
+  test("computeDiagramCellSize is Retina DPI-independent and supports zoom", () => {
+    // 1x display (cell 10x20, aspect 2.0) vs 2x Retina display (cell 20x40, aspect 2.0)
+    // must produce identical terminal cell sizes so Retina never shrinks diagrams to half size.
+    const oneX = computeDiagramCellSize({
+      svgWidth: 420,
+      svgHeight: 560,
+      panelWidth: 120,
+      terminalWidth: 160,
+      terminalHeight: 45,
+      resolution: { width: 1600, height: 900 },
+    })
+    const retina = computeDiagramCellSize({
+      svgWidth: 420,
+      svgHeight: 560,
+      panelWidth: 120,
+      terminalWidth: 160,
+      terminalHeight: 45,
+      resolution: { width: 3200, height: 1800 },
+    })
+    expect(retina).toEqual(oneX)
+    expect(oneX.width).toBe(60)
+    expect(oneX.height).toBe(40)
+
+    const zoomed = computeDiagramCellSize({
+      svgWidth: 420,
+      svgHeight: 560,
+      panelWidth: 120,
+      terminalWidth: 160,
+      terminalHeight: 45,
+      resolution: { width: 3200, height: 1800 },
+      zoom: 1.5,
+    })
+    expect(zoomed.width).toBe(90)
+    expect(zoomed.height).toBe(60)
+
+    // Wide diagram clamps cleanly to available panel width
     const wide = computeDiagramCellSize({
       svgWidth: 1400,
       svgHeight: 700,
       panelWidth: 100,
       terminalWidth: 160,
       terminalHeight: 45,
-      resolution: { width: 1600, height: 900 },
+      resolution: { width: 3200, height: 1800 },
     })
     expect(wide.width).toBe(96)
     expect(wide.height).toBe(24)
-
-    const small = computeDiagramCellSize({
-      svgWidth: 200,
-      svgHeight: 120,
-      panelWidth: 100,
-      terminalWidth: 160,
-      terminalHeight: 45,
-      resolution: { width: 1600, height: 900 },
-    })
-    expect(small.width).toBe(25)
-    expect(small.height).toBe(8)
   })
 
   test("mermaidHandler handles standalone .mmd files as images", async () => {

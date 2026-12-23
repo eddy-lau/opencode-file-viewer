@@ -164,6 +164,7 @@ function Viewer(props: { panel: PanelInput }) {
   const [pageBusy, setPageBusy] = createSignal(false)
   const [fileLabel, setFileLabel] = createSignal("")
   const [rawDiagrams, setRawDiagrams] = createSignal(false)
+  const [diagramZoom, setDiagramZoom] = createSignal(1)
   const [markdownEl, setMarkdownEl] = createSignal<unknown>()
   let scrollbox: ScrollBoxRenderable | undefined
   let style: SyntaxStyle | undefined
@@ -293,6 +294,38 @@ function Viewer(props: { panel: PanelInput }) {
           },
         },
         {
+          id: `${COMMAND_PREFIX}diagrams.zoom.in`,
+          title: "Zoom diagrams in",
+          bind: "+",
+          run: () => {
+            if (content()?.kind === "markdown") setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100))
+          },
+        },
+        {
+          id: `${COMMAND_PREFIX}diagrams.zoom.in.eq`,
+          title: "Zoom diagrams in",
+          bind: "=",
+          run: () => {
+            if (content()?.kind === "markdown") setDiagramZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100))
+          },
+        },
+        {
+          id: `${COMMAND_PREFIX}diagrams.zoom.out`,
+          title: "Zoom diagrams out",
+          bind: "-",
+          run: () => {
+            if (content()?.kind === "markdown") setDiagramZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))
+          },
+        },
+        {
+          id: `${COMMAND_PREFIX}diagrams.zoom.reset`,
+          title: "Reset diagram zoom",
+          bind: "0",
+          run: () => {
+            if (content()?.kind === "markdown") setDiagramZoom(1)
+          },
+        },
+        {
           id: `${COMMAND_PREFIX}open`,
           title: "Open externally",
           bind: "o",
@@ -335,6 +368,7 @@ function Viewer(props: { panel: PanelInput }) {
     setPageImage(undefined)
     setPageBusy(false)
     setRawDiagrams(false)
+    setDiagramZoom(1)
     setMarkdownEl(undefined)
     scrollbox?.scrollTo(0)
     try {
@@ -411,6 +445,7 @@ function Viewer(props: { panel: PanelInput }) {
   const markdownRenderBlock = createMemo(() => {
     if (rawDiagrams()) return undefined
     const panelWidth = props.panel.width
+    const zoom = diagramZoom()
     const themeMode = context.themeMode === "light" ? "light" : "dark"
     const renderer = context.renderer
     const hasResolution = Boolean(
@@ -418,7 +453,7 @@ function Viewer(props: { panel: PanelInput }) {
     )
     const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasResolution)
     const supportsPixelImages = protocol !== "blocks"
-    const background = themeMode === "light" ? "#ffffff" : "#0d1117"
+    const background = themeMode === "light" ? "#ffffff" : "#11161d"
 
     // Works across both @opentui/core 0.9+ (renderBlock: block.kind === "code")
     // and 0.6.x (renderNode: token.type === "code").
@@ -432,7 +467,7 @@ function Viewer(props: { panel: PanelInput }) {
       if (supportsPixelImages) {
         const rendered = renderDiagramToSvg(lang, source, themeMode)
         if (rendered) {
-          const png = renderSvgToPngSync(rendered.svg, { maxWidth: 1600, background })
+          const png = renderSvgToPngSync(rendered.svg, { maxWidth: 2400, background })
           if (png) {
             const size = computeDiagramCellSize({
               svgWidth: rendered.width,
@@ -441,6 +476,7 @@ function Viewer(props: { panel: PanelInput }) {
               terminalWidth: renderer.terminalWidth,
               terminalHeight: renderer.terminalHeight,
               resolution: renderer.resolution,
+              zoom,
             })
             return new ImageRenderable(renderer, {
               source: png.path,
@@ -560,7 +596,7 @@ function Viewer(props: { panel: PanelInput }) {
         </Show>
         <text fg="#484f58">
           {content()?.kind === "markdown"
-            ? `↑↓/j-k scroll · pgup/dn · r ${rawDiagrams() ? "diagrams" : "raw"} · f full · o open · esc close`
+            ? `↑↓/j-k scroll · pgup/dn · +/- zoom · r ${rawDiagrams() ? "diagrams" : "raw"} · f full · o open · esc close`
             : "←→ page · ↑↓/j-k scroll · pgup/dn · f full · o open · esc close"}
         </text>
       </box>

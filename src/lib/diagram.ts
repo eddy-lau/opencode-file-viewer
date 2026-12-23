@@ -26,15 +26,15 @@ const FENCE_DIAGRAM_RE = /(?:^|\n)[ \t]*`{3,}[ \t]*(?:mermaid|mmd|svg|dot|graphv
 const CJK_RE = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]/
 
 const DARK_THEME: RenderOptions = {
-  bg: "#0d1117",
-  fg: "#e6edf3",
-  line: "#8b949e",
+  bg: "#11161d",
+  fg: "#f0f6fc",
+  line: "#9da7b3",
   accent: "#58a6ff",
-  muted: "#8b949e",
-  surface: "#161b22",
-  border: "#30363d",
+  muted: "#b1bac4",
+  surface: "#1c232d",
+  border: "#485463",
   font: "Arial",
-  padding: 32,
+  padding: 20,
 }
 
 const LIGHT_THEME: RenderOptions = {
@@ -44,9 +44,9 @@ const LIGHT_THEME: RenderOptions = {
   accent: "#0969da",
   muted: "#57606a",
   surface: "#f6f8fa",
-  border: "#d0d7de",
+  border: "#b8c1cc",
   font: "Arial",
-  padding: 32,
+  padding: 20,
 }
 
 /** Candidate system sans/mono TTF fonts across macOS, Linux, and Windows. */
@@ -513,10 +513,10 @@ export function renderSvgToPngSync(
   options: { maxWidth?: number; background?: string } = {},
 ): RenderedPng | null {
   const { width, height } = extractSvgDimensions(svg)
-  const background = options.background ?? "#0d1117"
-  const maxWidth = options.maxWidth ?? 1600
-  // Render at up to 2x native SVG width (capped at maxWidth) for crisp text on HiDPI displays.
-  const targetWidth = Math.max(200, Math.min(maxWidth, Math.round(width * 2)))
+  const background = options.background ?? "#11161d"
+  const maxWidth = options.maxWidth ?? 2400
+  // Render at up to 2.5x native SVG width (capped at maxWidth) for razor-sharp text on Retina displays.
+  const targetWidth = Math.max(400, Math.min(maxWidth, Math.round(width * 2.5)))
   const targetHeight = Math.max(1, Math.round((height / width) * targetWidth))
 
   const hash = createHash("sha1")
@@ -584,8 +584,12 @@ export function renderSvgToPngSync(
 
 /**
  * Computes terminal cell dimensions `(cols, rows)` for an inline diagram image
- * inside a scrollable Markdown panel, preserving aspect ratio without blowing up
- * small diagrams.
+ * inside a scrollable Markdown panel.
+ *
+ * Scales SVG units relative to terminal cell height (DPI-independent, so Retina
+ * 2x pixel backing stores never shrink diagrams to half size): ~14 SVG units
+ * (roughly one 13px label line) maps to ~1 terminal row at zoom 1.0, clamped to
+ * the available panel width.
  */
 export function computeDiagramCellSize(input: {
   svgWidth: number
@@ -594,6 +598,7 @@ export function computeDiagramCellSize(input: {
   terminalWidth?: number
   terminalHeight?: number
   resolution?: { width: number; height: number } | null
+  zoom?: number
   maxRows?: number
 }): { width: number; height: number } {
   const availCols = Math.max(24, Math.floor(input.panelWidth) - 4)
@@ -605,24 +610,27 @@ export function computeDiagramCellSize(input: {
     (input.terminalHeight ?? 0) > 0
 
   let cellAspectRatio = 2
-  let displayCols = availCols
-
   if (hasPixelRes) {
     const cellW = input.resolution!.width / input.terminalWidth!
     const cellH = input.resolution!.height / input.terminalHeight!
     if (cellW > 0 && cellH > 0) {
       cellAspectRatio = cellH / cellW
-      // Keep small diagrams near natural size while letting wide diagrams fill the panel.
-      const naturalCols = Math.ceil((input.svgWidth * 1.25) / cellW)
-      displayCols = Math.max(20, Math.min(availCols, naturalCols))
     }
   }
 
-  const maxRows = input.maxRows ?? 44
+  const zoom = Math.max(0.5, Math.min(2.5, input.zoom ?? 1))
+  // 14 SVG units per terminal row matches the terminal's body font size on both 1x and Retina displays.
+  const svgUnitsPerRow = 14 / zoom
+  const naturalCols = Math.ceil((input.svgWidth / svgUnitsPerRow) * cellAspectRatio)
+  const displayCols = Math.max(28, Math.min(availCols, naturalCols))
+
+  const maxRows = input.maxRows ?? 72
   const aspect = input.svgWidth > 0 ? input.svgHeight / input.svgWidth : 0.5
-  let rows = Math.max(6, Math.ceil((aspect * displayCols) / cellAspectRatio))
-  if (rows > maxRows) {
-    rows = maxRows
+  const idealRows = Math.max(8, Math.ceil((aspect * displayCols) / cellAspectRatio))
+  if (idealRows <= maxRows) {
+    return { width: displayCols, height: idealRows }
   }
-  return { width: displayCols, height: rows }
+  // If height hits maxRows, shrink width proportionally so aspect ratio stays clean.
+  const clampedCols = Math.max(24, Math.round((maxRows * cellAspectRatio) / aspect))
+  return { width: Math.min(displayCols, clampedCols), height: maxRows }
 }

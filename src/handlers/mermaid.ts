@@ -13,8 +13,8 @@ export const mermaidHandler: ViewerHandler = {
     try {
       const rendered = renderMermaidToSvg(source, "dark")
       const png = renderSvgToPngSync(rendered.svg, {
-        maxWidth: Math.max(1200, target?.longEdge ?? 1600),
-        background: "#0d1117",
+        maxWidth: Math.max(1600, target?.longEdge ?? 2400),
+        background: "#11161d",
       })
       if (png) return { kind: "image", path: png.path }
     } catch {
